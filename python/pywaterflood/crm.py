@@ -224,13 +224,14 @@ class CRM:
             msg = "primary must be a boolean"
             raise TypeError(msg)
         self.primary = primary
-        if constraints not in (
+        valid_constraints = (
             "positive",
             "up-to one",
             "sum-to-one",
             "sum-to-one injector",
-        ):
-            msg = "Invalid constraints"
+        )
+        if constraints not in valid_constraints:
+            msg = f"Constraint must be one of {valid_constraints}, not {constraints}."
             raise ValueError(msg)
         self.constraints = constraints
         self.tau_selection = tau_selection
@@ -941,6 +942,174 @@ class CrmCompensated(CRM):
         _, _, _, n_pressure = self._opt_numbers()
         pressure_guess = np.ones(n_pressure)
         return [np.concatenate([guess[i], pressure_guess]) for i in range(len(guess))]
+
+
+class CrmInjector(CRM):
+    """Capacitance-resistance model where there are injector, rather than producer, constraints.
+
+    CRM uses a physics-inspired mass balance approach to explain production for
+    waterfloods. It treats each injector-producer well pair as a system
+    with mass input, output, and pressure related to the mass balance.
+    Several versions exist and can be selected from the arguments.
+
+    The default arguments give the best results for most scenarios, but they
+    can be sub-optimal if there is insufficient data, and they run slower than
+    models with more simplifying assumptions.
+
+    Args
+    ----------
+    primary : bool
+        Whether to model primary production (True is strongly recommended)
+    tau_selection : str
+        How many tau values to select
+            - If 'per-pair', fit tau for each producer-injector pair
+            - If 'per-producer', fit tau for each producer (CRMP model)
+    constraints : str
+        Gains are nonnegative. 'positive' (default) leaves totals unrestricted.
+        For each injector, 'up-to one' caps the sum across producers at one,
+        and 'sum-to-one' requires that sum to equal one.
+
+    Examples
+    ----------
+    >>> crm = CrmInjector(True, "per-pair", "sum-to-one")
+    """
+
+    def __init__(
+        self,
+        primary: bool = True,
+        tau_selection: str = "per-pair",
+        constraints: str = "positive",
+    ):
+        """Initialize CRM with appropriate settings."""
+        if not isinstance(primary, bool):
+            msg = "primary must be a boolean"
+            raise TypeError(msg)
+        self.primary = primary
+        if constraints not in (
+            "positive",
+            "up-to one",
+            "sum-to-one",
+        ):
+            msg = f"Constraints must be one of ('positive', 'up-to one', 'sum-to-one'), not {constraints}"
+            raise ValueError(msg)
+        self.constraints = constraints
+        self.tau_selection = tau_selection
+        if tau_selection == "per-pair":
+            self.q_CRM = q_CRM_perpair
+        elif tau_selection == "per-producer":
+            self.q_CRM = q_CRM_perproducer
+        else:
+            msg = f'tau_selection must be one of ("per-pair","per-producer"), not {tau_selection}'
+            raise ValueError(msg)
+
+    def fit(
+        self,
+        production: NDArray,
+        injection: NDArray,
+        time: NDArray,
+        initial_guess: NDArray = None,
+        num_cores: int = 1,
+        random: bool = False,
+        **kwargs,
+    ):
+        """Build a CRM model from the production and injection data.
+
+        Args
+        ----------
+        production : NDArray
+            production rates for each time period,
+            shape: (n_time, n_producers)
+        injection : NDArray
+            injection rates for each time period,
+            shape: (n_time, n_injectors)
+        time : NDArray
+            relative time for each rate measurement, starting from 0,
+            shape: (n_time)
+        initial_guess : NDArray
+            initial guesses for gains, taus, primary production contribution
+            shape: (n_producers, parameters_per_producer)
+        num_cores : int
+            number of cores to run fitting procedure on, defaults to 1
+        random : bool
+            whether to randomly initialize the gains
+        **kwargs:
+            keyword arguments to pass to scipy.optimize fitting routine
+
+        Returns
+        ----------
+        self: trained model
+
+        Example
+        -------
+        >>> gh_url = (
+        ...     "https://raw.githubusercontent.com/frank1010111/pywaterflood/master/testing/data/"
+        ... )
+        >>> prod = pd.read_csv(gh_url + "production.csv", header=None).values
+        >>> inj = pd.read_csv(gh_url + "injection.csv", header=None).values
+        >>> time = pd.read_csv(gh_url + "time.csv", header=None).values[:, 0]
+        >>> crm = CrmInjector(True, "per-pair", "up-to one")
+        >>> crm.fit(prod, inj, time)
+        """
+        if initial_guess is not None:
+            initial_guess = np.asarray(initial_guess).tolist()
+        if self.constraints == "positive":
+            return super().fit(
+                production, injection, time, initial_guess, num_cores, random, **kwargs
+            )
+
+        _validate_inputs(production, injection, time)
+        self.production = production
+        self.injection = injection
+        self.time = time
+
+        if initial_guess is None:
+            initial_guess = self._get_initial_guess(random=random)
+
+        # Each producer block starts with one gain per injector, followed by
+        # time constants and optional primary parameters outside the balance.
+        n_prod = production.shape[1]
+        n_inj = injection.shape[1]
+        width = sum(self._opt_numbers())
+        balance = np.tile(np.eye(n_inj, width), n_prod)
+        lower = 1 if self.constraints == "sum-to-one" else 0
+        constraint = optimize.LinearConstraint(balance, lower, 1)
+        bounds, _ = self._get_bounds()
+
+        # Scale the objective to keep large field rates from overwhelming SLSQP.
+        scale = max(np.mean(production**2), 1.0)
+
+        def well_error(params, rates):
+            predicted = self._calculate_qhat(params, rates, injection, time)
+            return np.sum((rates - predicted) ** 2) / scale
+
+        def residual(x):
+            wells = zip(x.reshape(n_prod, width), production.T)
+            if num_cores == 1:
+                return sum(well_error(params, rates) for params, rates in wells)
+            return sum(parallel(delayed(well_error)(params, rates) for params, rates in wells))
+
+        with Parallel(n_jobs=num_cores, prefer="threads") as parallel:
+            result = optimize.minimize(
+                residual,
+                np.ravel(initial_guess),
+                bounds=bounds * n_prod,
+                constraints=constraint,
+                **kwargs,
+            )
+
+        totals = balance @ result.x
+        if not np.all((totals >= lower - 1e-6) & (totals <= 1 + 1e-6)):
+            msg = f"Injector gain constraints violated: {result.message}"
+            raise RuntimeError(msg)
+
+        opts_perwell = [self._split_opts(row) for row in result.x.reshape(n_prod, width)]
+        gains_perwell, tau_perwell, gains_producer, tau_producer = map(list, zip(*opts_perwell))
+
+        self.gains: NDArray = np.vstack(gains_perwell)
+        self.tau: NDArray = np.vstack(tau_perwell)
+        self.gains_producer = np.array(gains_producer)
+        self.tau_producer = np.array(tau_producer)
+        return self
 
 
 def _validate_inputs(
