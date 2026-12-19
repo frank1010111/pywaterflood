@@ -407,7 +407,6 @@ class TestExport:
 
 @pytest.mark.parametrize(("primary", "tau_selection", "constraints"), test_args)
 class TestCompensated:
-
     @pytest.mark.parametrize("random", [True, False])
     @pytest.mark.parametrize("num_cores", [1, 4])
     @pytest.mark.parametrize("initial_guess", [True, None])
@@ -538,3 +537,55 @@ class TestPredictCompensated:
         assert resid1 == pytest.approx(resid2)
         assert resid1 == pytest.approx(resid3)
         assert resid1.shape == (len(time), production.shape[-1])
+
+
+@pytest.mark.parametrize("tau_selection", tau_selection)
+@pytest.mark.parametrize(
+    ("constraint", "total"), [("sum-to-one", 1.0), ("up-to one", 0.7), ("positive", 1.4)]
+)
+def test_injector_gain_allocation(tau_selection, constraint, total):
+    time = np.arange(20.0)
+    injection = np.ones((time.size, 1))
+    response = q_CRM_perpair(injection, time, np.ones(1), np.ones(1))
+    gains = total * np.array([0.25, 0.75])
+    production = response[:, None] * gains
+    crm = CrmInjector(False, tau_selection, constraint)
+    crm.fit(production, injection, time)
+
+    np.testing.assert_allclose(crm.gains.sum(axis=0), total, atol=1e-3)
+    np.testing.assert_allclose(crm.gains[:, 0], gains, atol=1e-3)
+
+
+@pytest.mark.parametrize("constraint", ["sum-to-one", "up-to one"])
+def test_injector_gain_limits(constraint):
+    time = np.arange(20.0)
+    injection = np.column_stack((time % 2, time % 3))
+    production = np.full((time.size, 3), 2.0)
+    crm = CrmInjector(True, "per-pair", constraint)
+    crm.fit(production, injection, time)
+    assert np.all(crm.gains >= 0)
+    totals = crm.gains.sum(axis=0)
+    if constraint == "sum-to-one":
+        np.testing.assert_allclose(totals, 1, atol=1e-6)
+    else:
+        assert np.all(totals <= 1 + 1e-6)
+
+
+def test_injector_reservoir_limits(reservoir_simulation_data):
+    injection, production, time = reservoir_simulation_data
+    crm = CrmInjector(constraints="up-to one")
+    crm.fit(production[:30], injection[:30], time[:30])
+    assert np.all(crm.gains.sum(axis=0) <= 1 + 1e-6)
+
+
+def test_injector_rejects_infeasible_fit():
+    crm = CrmInjector(False, "per-pair", "sum-to-one")
+    guess = np.ones((2, 2))
+    with pytest.raises(RuntimeError, match="Injector gain"):
+        crm.fit(
+            np.ones((5, 2)),
+            np.ones((5, 1)),
+            np.arange(5.0),
+            initial_guess=guess,
+            options={"maxiter": 0},
+        )
