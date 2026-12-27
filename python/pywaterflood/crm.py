@@ -965,17 +965,13 @@ class CrmInjector(CRM):
             - If 'per-pair', fit tau for each producer-injector pair
             - If 'per-producer', fit tau for each producer (CRMP model)
     constraints : str
-        How to constrain the gains
-            * If 'up-to one' (default), let gains vary from 0 (no connection) to 1 \
-           (all injection goes to producer)
-            * If 'positive', require each gain to be positive \
-                (It is unlikely to go negative in real life)
-            * If 'sum-to-one', require each injector's \
-                gains to sum to one (all injection accounted for)
+        Gains are nonnegative. 'positive' (default) leaves totals unrestricted.
+        For each injector, 'up-to one' caps the sum across producers at one,
+        and 'sum-to-one' requires that sum to equal one.
 
     Examples
     ----------
-    >>> crm = CRM(True, "per-pair", "sum-to-one")
+    >>> crm = CrmInjector(True, "per-pair", "sum-to-one")
     """
 
     def __init__(
@@ -1031,7 +1027,7 @@ class CrmInjector(CRM):
             shape: (n_time)
         initial_guess : NDArray
             initial guesses for gains, taus, primary production contribution
-            shape: (len(guess), n_producers)
+            shape: (n_producers, parameters_per_producer)
         num_cores : int
             number of cores to run fitting procedure on, defaults to 1
         random : bool
@@ -1051,42 +1047,62 @@ class CrmInjector(CRM):
         >>> prod = pd.read_csv(gh_url + "production.csv", header=None).values
         >>> inj = pd.read_csv(gh_url + "injection.csv", header=None).values
         >>> time = pd.read_csv(gh_url + "time.csv", header=None).values[:, 0]
-        >>> crm = CRM(True, "per-pair", "up-to one")
+        >>> crm = CrmInjector(True, "per-pair", "up-to one")
         >>> crm.fit(prod, inj, time)
         """
+        if initial_guess is not None:
+            initial_guess = np.asarray(initial_guess).tolist()
+        if self.constraints == "positive":
+            return super().fit(
+                production, injection, time, initial_guess, num_cores, random, **kwargs
+            )
+
         _validate_inputs(production, injection, time)
         self.production = production
         self.injection = injection
         self.time = time
 
-        if not initial_guess:
+        if initial_guess is None:
             initial_guess = self._get_initial_guess(random=random)
-        bounds, constraints = self._get_bounds()
 
-        def fit_well(production, x0):
-            # residual is an L2 norm
-            def residual(x, production):
-                return sum(
-                    (production - self._calculate_qhat(x, production, injection, time)) ** 2
-                )
+        # Each producer block starts with one gain per injector, followed by
+        # time constants and optional primary parameters outside the balance.
+        n_prod = production.shape[1]
+        n_inj = injection.shape[1]
+        width = sum(self._opt_numbers())
+        balance = np.tile(np.eye(n_inj, width), n_prod)
+        lower = 1 if self.constraints == "sum-to-one" else 0
+        constraint = optimize.LinearConstraint(balance, lower, 1)
+        bounds, _ = self._get_bounds()
 
-            return optimize.minimize(
+        # Scale the objective to keep large field rates from overwhelming SLSQP.
+        scale = max(np.mean(production**2), 1.0)
+
+        def well_error(params, rates):
+            predicted = self._calculate_qhat(params, rates, injection, time)
+            return np.sum((rates - predicted) ** 2) / scale
+
+        def residual(x):
+            wells = zip(x.reshape(n_prod, width), production.T)
+            if num_cores == 1:
+                return sum(well_error(params, rates) for params, rates in wells)
+            return sum(parallel(delayed(well_error)(params, rates) for params, rates in wells))
+
+        with Parallel(n_jobs=num_cores, prefer="threads") as parallel:
+            result = optimize.minimize(
                 residual,
-                x0,
-                bounds=bounds,
-                constraints=constraints,
-                args=(production,),
+                np.ravel(initial_guess),
+                bounds=bounds * n_prod,
+                constraints=constraint,
                 **kwargs,
             )
 
-        if num_cores == 1:
-            results = map(fit_well, self.production.T, initial_guess)
-        else:
-            results = Parallel(n_jobs=num_cores)(
-                delayed(fit_well)(p, x0) for p, x0 in zip(self.production.T, initial_guess)
-            )
+        totals = balance @ result.x
+        if not np.all((totals >= lower - 1e-6) & (totals <= 1 + 1e-6)):
+            msg = f"Injector gain constraints violated: {result.message}"
+            raise RuntimeError(msg)
 
-        opts_perwell = [self._split_opts(r["x"]) for r in results]
+        opts_perwell = [self._split_opts(row) for row in result.x.reshape(n_prod, width)]
         gains_perwell, tau_perwell, gains_producer, tau_producer = map(list, zip(*opts_perwell))
 
         self.gains: NDArray = np.vstack(gains_perwell)
