@@ -41,7 +41,10 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          # rustc 1.101.0 crashes compiling numpy 0.28.0 on Windows MSVC.
+          toolchain: ${{ matrix.os == 'windows' && '1.100.1' || 'stable' }}
 
       - name: Install uv
         uses: astral-sh/setup-uv@v7
