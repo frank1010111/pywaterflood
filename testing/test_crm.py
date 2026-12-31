@@ -103,12 +103,19 @@ def test_q_primary(reservoir_simulation_data):
 
 @pytest.mark.parametrize("per_pair", [True, False])
 @pytest.mark.parametrize("with_primary", [True, False])
-def test_crm_loss_gradient(per_pair, with_primary):
+@pytest.mark.parametrize("compensated", [True, False])
+def test_crm_loss_gradient(per_pair, with_primary, compensated):
     time = np.array([0.0, 2.0, 7.0, 8.5, 30.0])
     production = np.array([3.0, 2.0, 6.0, 9.0, 4.0])
     injection = np.array([[100.0, 40.0], [3, 0], [0, 5], [2, 7], [0, 0]])
     taus = [4.0, 17.0] if per_pair else [4.0]
     params = np.array([0.25, 0.6, *taus, *([0.9, 35.0] if with_primary else [])])
+
+    pressure = None
+    if compensated:
+        field = np.array([[20.0, 18.0], [17.0, 19.0], [18.0, 15.0], [16.0, 14.0], [15.0, 13.0]])
+        pressure = (field[:, 1], field)
+        params = np.append(params, [0.3, 0.8])
 
     def objective(x):
         if per_pair:
@@ -116,11 +123,14 @@ def test_crm_loss_gradient(per_pair, with_primary):
         else:
             prediction = q_CRM_perproducer(injection, time, x[:2], x[2])
         if with_primary:
-            prediction += q_primary(production, time, *x[-2:])
+            start = 2 + len(taus)
+            prediction += q_primary(production, time, *x[start : start + 2])
+        if pressure is not None:
+            prediction += q_bhp(*pressure, x[-2:])
         return np.sum((prediction - production) ** 2)
 
     loss, gradient = _core.crm_loss_gradient(
-        params, production, injection, time, per_pair, with_primary
+        params, production, injection, time, per_pair, with_primary, pressure
     )
     eps = 1e-5
     numeric = [
@@ -744,3 +754,32 @@ def test_compensated_injector_balance(constraint, total, selection, with_primary
 def test_compensated_invalid_constraint_axis():
     with pytest.raises(ValueError, match="constraint_axis"):
         CrmCompensated(constraint_axis="invalid")
+
+
+@pytest.mark.parametrize("axis", ["producer", "injector"])
+def test_compensated_analytic_fit(monkeypatch, axis):
+    time = np.arange(20.0)
+    injection = np.column_stack((time % 4 + 1, time % 5 + 2))
+    pressure = np.column_stack((100 - time, 100 - time + time % 3))
+    production = injection + 2
+    minimize = optimize.minimize
+    results = []
+
+    def record_fit(*args, **kwargs):
+        result = minimize(*args, **kwargs)
+        assert result.success, result.message
+        results.append(result)
+        return result
+
+    monkeypatch.setattr(optimize, "minimize", record_fit)
+    evaluations = []
+    losses = []
+    for kwargs in ({}, {"jac": None}):
+        results.clear()
+        crm = CrmCompensated(False, "per-pair", "sum-to-one", constraint_axis=axis)
+        crm.fit(production, pressure, injection, time, options={"ftol": 1e-10}, **kwargs)
+        evaluations.append(sum(result.nfev for result in results))
+        losses.append(np.sum((crm.predict() - production) ** 2))
+
+    assert evaluations[0] < evaluations[1]
+    np.testing.assert_allclose(losses[0], losses[1], atol=1e-6)
