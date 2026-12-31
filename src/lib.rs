@@ -89,7 +89,7 @@ fn _core<'py>(_py: Python, m: &Bound<'py, PyModule>) -> PyResult<()> {
     }
 
     #[pyfn(m)]
-    #[pyo3(name = "crm_loss_gradient")]
+    #[pyo3(name = "crm_loss_gradient", signature = (params, production, injection, time, per_pair, primary, pressure=None))]
     fn crm_loss_gradient_py<'py>(
         py: Python<'py>,
         params: PyReadonlyArray1<f64>,
@@ -98,6 +98,7 @@ fn _core<'py>(_py: Python, m: &Bound<'py, PyModule>) -> PyResult<()> {
         time: PyReadonlyArray1<f64>,
         per_pair: bool,
         primary: bool,
+        pressure: Option<(PyReadonlyArray1<f64>, PyReadonlyArray2<f64>)>,
     ) -> PyResult<(f64, Bound<'py, PyArray1<f64>>)> {
         let (loss, gradient) = crm::crm_loss_gradient(
             params.as_array(),
@@ -106,6 +107,9 @@ fn _core<'py>(_py: Python, m: &Bound<'py, PyModule>) -> PyResult<()> {
             time.as_array(),
             per_pair,
             primary,
+            pressure
+                .as_ref()
+                .map(|(local, field)| (local.as_array(), field.as_array())),
         )
         .map_err(pyo3::exceptions::PyValueError::new_err)?;
         Ok((loss, gradient.into_pyarray(py)))
