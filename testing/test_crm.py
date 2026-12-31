@@ -15,6 +15,7 @@ from pywaterflood.crm import (
     q_primary,
     random_weights,
 )
+from scipy import optimize
 
 primary = (True, False)
 tau_selection = ("per-pair", "per-producer")
@@ -652,3 +653,67 @@ def test_injector_rejects_infeasible_fit():
             initial_guess=guess,
             options={"maxiter": 0},
         )
+
+
+@pytest.mark.parametrize("constraint", ["sum-to-one", "up-to one"])
+@pytest.mark.parametrize("with_primary", [True, False])
+@pytest.mark.parametrize("selection", tau_selection)
+def test_injector_analytic_fit(monkeypatch, constraint, with_primary, selection):
+    minimize = optimize.minimize
+    results = []
+
+    def record_fit(*args, **kwargs):
+        result = minimize(*args, **kwargs)
+        assert result.success, result.message
+        results.append(result)
+        return result
+
+    monkeypatch.setattr(optimize, "minimize", record_fit)
+    time = np.arange(20.0)
+    injection = np.column_stack((time % 2, time % 3)) * 10
+    production = injection @ np.array([[0.4, 0.6], [0.7, 0.3]]) + 1
+    width = 2 + (2 if selection == "per-pair" else 1) + 2 * with_primary
+    guess = np.full((2, width), 0.5)
+    totals = []
+    for kwargs in ({}, {"jac": None}):
+        crm = CrmInjector(with_primary, selection, constraint)
+        crm.fit(
+            production,
+            injection,
+            time,
+            initial_guess=guess,
+            options={"ftol": 1e-10, "maxiter": 300},
+            **kwargs,
+        )
+        totals.append(crm.gains.sum(axis=0))
+
+    analytic, numeric = results
+    assert analytic.nfev < numeric.nfev
+    np.testing.assert_allclose(analytic.fun, numeric.fun, atol=1e-6)
+    np.testing.assert_allclose(totals[0], totals[1], atol=1e-4)
+
+
+def test_injector_custom_gradient():
+    calls = []
+
+    def jac(x):
+        calls.append(x.copy())
+        return np.zeros_like(x)
+
+    time = np.arange(5.0)
+    rates = np.ones((time.size, 1))
+    crm = CrmInjector(True, "per-pair", "sum-to-one")
+    crm.fit(rates, rates, time, initial_guess=np.ones((1, 4)), jac=jac)
+    assert calls
+
+
+def test_injector_custom_response_fallback():
+    crm = CrmInjector(False, "per-pair", "up-to one")
+
+    def custom_response(injection, _time, gains, _taus):
+        return 2 * injection @ gains
+
+    crm.q_CRM = custom_response
+    rates = np.ones((5, 1))
+    crm.fit(rates, rates, np.arange(5.0))
+    np.testing.assert_allclose(crm.gains, 0.5, atol=1e-6)
