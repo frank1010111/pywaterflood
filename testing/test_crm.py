@@ -621,12 +621,13 @@ def test_injector_gain_allocation(tau_selection, constraint, total):
 
 
 @pytest.mark.parametrize("constraint", ["sum-to-one", "up-to one"])
-def test_injector_gain_limits(constraint):
+@pytest.mark.parametrize("num_cores", [1, 2])
+def test_injector_gain_limits(constraint, num_cores):
     time = np.arange(20.0)
     injection = np.column_stack((time % 2, time % 3))
     production = np.full((time.size, 3), 2.0)
     crm = CrmInjector(True, "per-pair", constraint)
-    crm.fit(production, injection, time)
+    crm.fit(production, injection, time, num_cores=num_cores)
     assert np.all(crm.gains >= 0)
     totals = crm.gains.sum(axis=0)
     if constraint == "sum-to-one":
