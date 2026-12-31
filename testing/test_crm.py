@@ -718,3 +718,29 @@ def test_injector_custom_response_fallback():
     rates = np.ones((5, 1))
     crm.fit(rates, rates, np.arange(5.0))
     np.testing.assert_allclose(crm.gains, 0.5, atol=1e-6)
+
+
+@pytest.mark.parametrize(("constraint", "total"), [("sum-to-one", 1.0), ("up-to one", 0.7)])
+@pytest.mark.parametrize("selection", tau_selection)
+@pytest.mark.parametrize("with_primary", primary)
+def test_compensated_injector_balance(constraint, total, selection, with_primary):
+    time = np.arange(30.0)
+    injection = np.column_stack((time % 4 + 1, time % 5 + 2))
+    pressure = np.column_stack((100 - time, 100 - time))
+    gains = total * np.array([[0.2, 0.3], [0.8, 0.7]])
+    production = np.column_stack(
+        [q_CRM_perpair(injection, time, row, np.ones(2)) for row in gains]
+    )
+    production[1:] += 2.0
+    if with_primary:
+        production += production[0] * np.exp(-time[:, None] / 2)
+    crm = CrmCompensated(with_primary, selection, constraint, constraint_axis="injector")
+    crm.fit(production, pressure, injection, time, options={"ftol": 1e-11, "maxiter": 300})
+    np.testing.assert_allclose(crm.gains.sum(axis=0), total, atol=1e-4)
+    np.testing.assert_allclose(crm.gain_pressure.sum(axis=1), 2.0, atol=1e-4)
+    np.testing.assert_allclose(crm.predict(), production, atol=1e-4)
+
+
+def test_compensated_invalid_constraint_axis():
+    with pytest.raises(ValueError, match="constraint_axis"):
+        CrmCompensated(constraint_axis="invalid")
