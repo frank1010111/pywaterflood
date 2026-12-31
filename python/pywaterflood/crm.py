@@ -606,6 +606,16 @@ class CRM:
         n_primary = 2 if self.primary else 0
         return n_gains, n_tau, n_primary
 
+    def _use_analytic_gradient(self, kwargs, prediction):
+        """Default to the Rust gradient only for the matching built-in prediction."""
+        response = q_CRM_perpair if self.tau_selection == "per-pair" else q_CRM_perproducer
+        if (
+            getattr(self._calculate_qhat, "__func__", None) is not prediction
+            or self.q_CRM is not response
+        ):
+            return False
+        return kwargs.setdefault("jac", True) is True
+
     def _fit_injector_constraints(self, initial_guess, num_cores, kwargs, pressure=None):
         """Fit all producers jointly with a gain balance for each injector."""
         production, injection, time = self.production, self.injection, self.time
@@ -623,22 +633,16 @@ class CRM:
         scale = max(np.mean(production**2), 1.0)
 
         per_pair = self.tau_selection == "per-pair"
-        standard_model = getattr(
-            self._calculate_qhat, "__func__", None
-        ) is CRM._calculate_qhat and self.q_CRM is (
-            q_CRM_perpair if per_pair else q_CRM_perproducer
-        )
-        if standard_model:
-            kwargs.setdefault("jac", True)
-        analytic = standard_model and kwargs.get("jac") is True
+        prediction = CRM._calculate_qhat if pressure is None else CrmCompensated._calculate_qhat
+        analytic = self._use_analytic_gradient(kwargs, prediction)
 
         def well_error(params, index):
             rates = production[:, index]
+            extra = () if pressure is None else (pressure[:, index], pressure)
             if analytic:
                 return _core.crm_loss_gradient(
-                    params, rates, injection, time, per_pair, self.primary
+                    params, rates, injection, time, per_pair, self.primary, extra or None
                 )
-            extra = () if pressure is None else (pressure[:, index], pressure)
             predicted = self._calculate_qhat(params, rates, injection, time, *extra)
             return np.sum((rates - predicted) ** 2)
 
@@ -799,7 +803,9 @@ class CrmCompensated(CRM):
         random : bool
             whether to randomly initialize the gains
         **kwargs:
-            keyword arguments to pass to scipy.optimize fitting routine
+            Keyword arguments for scipy.optimize.minimize. Fits use an analytic
+            gradient by default. Pass jac=None for finite differences or supply
+            a callable for a custom gradient.
 
         Returns
         ----------
@@ -813,35 +819,41 @@ class CrmCompensated(CRM):
 
         if initial_guess is None:
             initial_guess = self._get_initial_guess(random=random)
-        bounds, constraints = self._get_bounds()
-
-        def fit_well(production, pressure_local, x0):
-            # residual is an L2 norm
-            def residual(x, production):
-                return sum(
-                    (
-                        production
-                        - self._calculate_qhat(
-                            x, production, injection, time, pressure_local, pressure
-                        )
-                    )
-                    ** 2
-                )
-
-            return optimize.minimize(
-                residual,
-                x0,
-                bounds=bounds,
-                constraints=constraints,
-                args=(production,),
-                **kwargs,
-            )
-
         if self.constraint_axis == "injector" and self.constraints != "positive":
             opts_perwell = self._fit_injector_constraints(
                 initial_guess, num_cores, kwargs, pressure
             )
         else:
+            bounds, constraints = self._get_bounds()
+            analytic = self._use_analytic_gradient(kwargs, CrmCompensated._calculate_qhat)
+            per_pair = self.tau_selection == "per-pair"
+
+            def fit_well(production, pressure_local, x0):
+                def residual(x, production):
+                    if analytic:
+                        return _core.crm_loss_gradient(
+                            x,
+                            production,
+                            injection,
+                            time,
+                            per_pair,
+                            self.primary,
+                            (pressure_local, pressure),
+                        )
+                    predicted = self._calculate_qhat(
+                        x, production, injection, time, pressure_local, pressure
+                    )
+                    return np.sum((production - predicted) ** 2)
+
+                return optimize.minimize(
+                    residual,
+                    x0,
+                    bounds=bounds,
+                    constraints=constraints,
+                    args=(production,),
+                    **kwargs,
+                )
+
             if num_cores == 1:
                 results = map(fit_well, self.production.T, pressure.T, initial_guess)
             else:
