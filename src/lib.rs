@@ -89,6 +89,29 @@ fn _core<'py>(_py: Python, m: &Bound<'py, PyModule>) -> PyResult<()> {
     }
 
     #[pyfn(m)]
+    #[pyo3(name = "crm_loss_gradient")]
+    fn crm_loss_gradient_py<'py>(
+        py: Python<'py>,
+        params: PyReadonlyArray1<f64>,
+        production: PyReadonlyArray1<f64>,
+        injection: PyReadonlyArray2<f64>,
+        time: PyReadonlyArray1<f64>,
+        per_pair: bool,
+        primary: bool,
+    ) -> PyResult<(f64, Bound<'py, PyArray1<f64>>)> {
+        let (loss, gradient) = crm::crm_loss_gradient(
+            params.as_array(),
+            production.as_array(),
+            injection.as_array(),
+            time.as_array(),
+            per_pair,
+            primary,
+        )
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        Ok((loss, gradient.into_pyarray(py)))
+    }
+
+    #[pyfn(m)]
     #[pyo3(name = "q_bhp")]
     fn q_bhp_py<'py>(
         py: Python<'py>,
