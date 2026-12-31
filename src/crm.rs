@@ -34,7 +34,8 @@ pub fn q_crm_perpair(
 }
 
 /// Unscaled sum of squared errors and gradient for one producer.
-/// Parameters are gains, shared or individual taus, then optional primary gain and tau.
+/// Parameters are gains, shared or individual taus, optional primary gain and tau,
+/// then one coefficient per pressure column.
 pub fn crm_loss_gradient(
     params: ArrayView1<'_, f64>,
     production: ArrayView1<'_, f64>,
@@ -42,11 +43,21 @@ pub fn crm_loss_gradient(
     time: ArrayView1<'_, f64>,
     per_pair: bool,
     primary: bool,
+    pressure: Option<(ArrayView1<'_, f64>, ArrayView2<'_, f64>)>,
 ) -> Result<(f64, Array1<f64>), &'static str> {
     const TAU_FLOOR: f64 = 1e-10;
     let n = injection.ncols();
     let primary_idx = n + if per_pair { n } else { 1 };
-    if params.len() != primary_idx + if primary { 2 } else { 0 } {
+    let pressure_idx = primary_idx + if primary { 2 } else { 0 };
+    let n_pressure = if let Some((local, field)) = &pressure {
+        if local.len() != time.len() || field.nrows() != time.len() {
+            return Err("Pressure and time dimensions must match");
+        }
+        field.ncols()
+    } else {
+        0
+    };
+    if params.len() != pressure_idx + n_pressure {
         return Err("Unexpected CRM parameter count");
     }
     if time.len() < 2 || production.len() != time.len() || injection.nrows() != time.len() {
@@ -56,6 +67,7 @@ pub fn crm_loss_gradient(
     let mut response = vec![0.0; n];
     let mut sensitivity = vec![0.0; n];
     let mut gradient = Array1::zeros(params.len());
+    let mut pressure_diff = vec![0.0; n_pressure];
     let mut loss = 0.0;
     for k in 0..time.len() {
         // Observation zero stands alone, so restart the history at observation one.
@@ -92,8 +104,20 @@ pub fn crm_loss_gradient(
             }
         }
 
+        // As in q_bhp, pressure contributes only after the first observation.
+        if let Some((local, field)) = &pressure {
+            if k > 0 {
+                for j in 0..n_pressure {
+                    pressure_diff[j] = local[k - 1] - field[[k, j]];
+                    predicted += params[pressure_idx + j] * pressure_diff[j];
+                }
+            }
+        }
         let error = predicted - production[k];
         loss += error * error;
+        for j in 0..n_pressure {
+            gradient[pressure_idx + j] += 2.0 * error * pressure_diff[j];
+        }
         for j in 0..n {
             gradient[j] += 2.0 * error * response[j];
             let tau_idx = if per_pair { n + j } else { n };

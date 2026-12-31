@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 from numpy.typing import NDArray
 
 def q_primary(
@@ -15,4 +13,5 @@ def crm_loss_gradient(
     time: NDArray,
     per_pair: bool,
     primary: bool,
+    pressure: tuple[NDArray, NDArray] | None = None,
 ) -> tuple[float, NDArray]: ...
