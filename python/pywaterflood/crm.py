@@ -744,12 +744,31 @@ class CRM:
 
 
 class CrmCompensated(CRM):
-    """Bottom-hole pressure compensated CRM.
+    """Fit a capacitance-resistance model with producer bottom-hole pressures.
 
-    Set constraint_axis="injector" to apply "up-to one" or "sum-to-one"
-    to each injector's gains across producers, as in CrmInjector. The default
-    "producer" preserves the independent fits of CRM. Pressure coefficients
-    and primary production parameters are excluded from the gain balance.
+    Parameters
+    ----------
+    primary : bool, default True
+        Include primary production decline. Injection and pressure contributions
+        remain active when this is False.
+    tau_selection : {"per-pair", "per-producer"}, default "per-pair"
+        Fit a time constant for each injector-producer pair or share one
+        time constant across all injectors feeding a producer.
+    constraints : {"positive", "up-to one", "sum-to-one"}, default "positive"
+        All gains are nonnegative. With ``"positive"``, gains have no upper
+        bound and producers are fitted independently on either axis.
+    constraint_axis : {"producer", "injector"}, default "producer"
+        On the producer axis, ``"up-to one"`` caps each gain at one and
+        ``"sum-to-one"`` makes each producer row sum to one.
+        On the injector axis, fit producers jointly so each injector column
+        sums to at most one or exactly one, respectively. Only injection
+        gains enter the balance.
+
+    Examples
+    --------
+    >>> model = CrmCompensated(constraints="sum-to-one", constraint_axis="injector")
+
+    After fitting, inspect ``model.gains.sum(axis=0)`` for injector totals.
     """
 
     def __init__(
@@ -780,7 +799,7 @@ class CrmCompensated(CRM):
     ):
         """Fit a CRM model from the production, pressure, and injection data.
 
-        Args
+        Parameters
         ----------
         production : NDArray
             production rates for each time period,
@@ -795,21 +814,22 @@ class CrmCompensated(CRM):
             relative time for each rate measurement, starting from 0,
             shape: (n_time)
         initial_guess : NDArray
-            initial guesses for gains, taus, primary production
-            contribution
-            shape: (len(guess), n_producers)
+            One row per producer containing injection gains, time constants,
+            optional primary gain and time constant, then one pressure
+            coefficient per producer.
         num_cores : int
             number of cores to run fitting procedure on, defaults to 1
         random : bool
             whether to randomly initialize the gains
-        **kwargs:
+        **kwargs : dict
             Keyword arguments for scipy.optimize.minimize. Fits use an analytic
-            gradient by default. Pass jac=None for finite differences or supply
+            gradient by default. Pass ``jac=None`` for finite differences or supply
             a callable for a custom gradient.
 
         Returns
         ----------
-        self: trained model
+        CrmCompensated
+            The fitted model.
         """
         _validate_inputs(production, injection, time, pressure)
         self.production = production
@@ -886,51 +906,37 @@ class CrmCompensated(CRM):
 
         If the injection and time are not provided, this will use the training values
 
-        Args
+        Parameters
         ----------
         injection : Optional NDArray
             The injection rates to input to the system, shape (n_time, n_inj)
         time : Optional NDArray
             The timesteps to predict
         connections : Optional dict
-            if present, the gains, tau, gains_producer, tau_producer matrices
+            Override fitted values using ``gains``, ``tau``, ``gains_producer``,
+            ``tau_producer`` or ``gains_pressure``.
         production : Optional NDArray
             The production (only takes first row to use for primary production decline)
+        pressure : NDArray, optional
+            Producer pressures of shape (n_time, n_producers). Defaults to
+            training pressures. Supply matching pressures for a new time grid.
 
         Returns
-        ----------
-        q_hat :NDArray
+        -------
+        q_hat : NDArray
             The predicted values, shape (n_time, n_producers)
 
-        Example
-        -------
-        Using the synthetic reservoir:
-
-        >>> gh_url = (
-        ...     "https://raw.githubusercontent.com/frank1010111/pywaterflood/master/testing/data/"
-        ... )
-        >>> prod = pd.read_csv(gh_url + "production.csv", header=None).values
-        >>> inj = pd.read_csv(gh_url + "injection.csv", header=None).values
-        >>> time = pd.read_csv(gh_url + "time.csv", header=None).values[:, 0]
-        >>> pressure = 1000 - prod * 0.1
-        >>> crm = CrmCompensated(True, "per-producer", "up-to one")
-        >>> crm.fit(prod, pressure, inj, time)
-        >>> crm.predict()
-
-        Starting from a known model:
-
-        >>> injection = np.ones((100, 2))
-        >>> production = np.ones((1, 1)) * 2
-        >>> pressure = 1000 - production * 0.1
-        >>> time = np.arange(100, dtype=float)
-        >>> connections = {
-        ...     "gains": np.ones((2, 1)) * 0.95,
-        ...     "tau": np.ones((2, 1)) * 3,
-        ...     "gains_producer": np.zeros(1),
-        ...     "tau_producer": np.ones(1),
-        ... }
-        >>> crm = CRM(False, "per-pair")
-        >>> crm.predict(injection, time, connections=connections, production=production)
+        Examples
+        --------
+        >>> time = np.arange(10.0)
+        >>> injection = np.ones((10, 1))
+        >>> pressure = np.column_stack((100 - time, 100 - time))
+        >>> production = np.ones((10, 2))
+        >>> crm = CrmCompensated(constraints="sum-to-one", constraint_axis="injector")
+        >>> _ = crm.fit(production, pressure, injection, time)
+        >>> crm.predict().shape
+        (10, 2)
+        >>> np.testing.assert_allclose(crm.gains.sum(axis=0), 1, atol=1e-6)
         """
         if int(injection is None) + int(time is None) == 1:
             msg = "Either both or neither of injection or time must be specified"
@@ -1028,7 +1034,7 @@ class CrmCompensated(CRM):
 
         :meta private:
 
-        Args
+        Parameters
         ----------
         tau_selection : str, one of 'per-pair' or 'per-producer'
             sets whether to use CRM (per-pair) or CRMp model
