@@ -606,6 +606,69 @@ class CRM:
         n_primary = 2 if self.primary else 0
         return n_gains, n_tau, n_primary
 
+    def _fit_injector_constraints(self, initial_guess, num_cores, kwargs, pressure=None):
+        """Fit all producers jointly with a gain balance for each injector."""
+        production, injection, time = self.production, self.injection, self.time
+        # Each producer block starts with one gain per injector, followed by
+        # time constants, primary terms and pressure coefficients outside the balance.
+        n_prod = production.shape[1]
+        n_inj = injection.shape[1]
+        width = sum(self._opt_numbers())
+        balance = np.tile(np.eye(n_inj, width), n_prod)
+        lower = 1 if self.constraints == "sum-to-one" else 0
+        constraint = optimize.LinearConstraint(balance, lower, 1)
+        bounds, _ = self._get_bounds()
+
+        # Scale the objective to keep large field rates from overwhelming SLSQP.
+        scale = max(np.mean(production**2), 1.0)
+
+        per_pair = self.tau_selection == "per-pair"
+        standard_model = getattr(
+            self._calculate_qhat, "__func__", None
+        ) is CRM._calculate_qhat and self.q_CRM is (
+            q_CRM_perpair if per_pair else q_CRM_perproducer
+        )
+        if standard_model:
+            kwargs.setdefault("jac", True)
+        analytic = standard_model and kwargs.get("jac") is True
+
+        def well_error(params, index):
+            rates = production[:, index]
+            if analytic:
+                return _core.crm_loss_gradient(
+                    params, rates, injection, time, per_pair, self.primary
+                )
+            extra = () if pressure is None else (pressure[:, index], pressure)
+            predicted = self._calculate_qhat(params, rates, injection, time, *extra)
+            return np.sum((rates - predicted) ** 2)
+
+        def residual(x):
+            wells = zip(x.reshape(n_prod, width), range(n_prod))
+            if num_cores == 1:
+                results = [well_error(params, index) for params, index in wells]
+            else:
+                results = parallel(delayed(well_error)(params, index) for params, index in wells)
+            if analytic:
+                losses, gradients = zip(*results)
+                return sum(losses) / scale, np.concatenate(gradients) / scale
+            return sum(results) / scale
+
+        with Parallel(n_jobs=num_cores, prefer="threads") as parallel:
+            result = optimize.minimize(
+                residual,
+                np.ravel(initial_guess),
+                bounds=bounds * n_prod,
+                constraints=constraint,
+                **kwargs,
+            )
+
+        totals = balance @ result.x
+        if not np.all((totals >= lower - 1e-6) & (totals <= 1 + 1e-6)):
+            msg = f"Injector gain constraints violated: {result.message}"
+            raise RuntimeError(msg)
+
+        return [self._split_opts(row) for row in result.x.reshape(n_prod, width)]
+
     def _get_bounds(self, constraints: str = "") -> tuple[tuple, tuple | dict]:
         """Create bounds for the model from initialized constraints."""
         if constraints:
@@ -677,7 +740,28 @@ class CRM:
 
 
 class CrmCompensated(CRM):
-    """Bottom-hole pressure compensated CRM."""
+    """Bottom-hole pressure compensated CRM.
+
+    Set constraint_axis="injector" to apply "up-to one" or "sum-to-one"
+    to each injector's gains across producers, as in CrmInjector. The default
+    "producer" preserves the independent fits of CRM. Pressure coefficients
+    and primary production parameters are excluded from the gain balance.
+    """
+
+    def __init__(
+        self,
+        primary: bool = True,
+        tau_selection: str = "per-pair",
+        constraints: str = "positive",
+        *,
+        constraint_axis: str = "producer",
+    ):
+        """Select the gain constraint axis for pressure-compensated fits."""
+        super().__init__(primary, tau_selection, constraints)
+        if constraint_axis not in ("producer", "injector"):
+            msg = "constraint_axis must be 'producer' or 'injector'"
+            raise ValueError(msg)
+        self.constraint_axis = constraint_axis
 
     def fit(
         self,
@@ -753,15 +837,20 @@ class CrmCompensated(CRM):
                 **kwargs,
             )
 
-        if num_cores == 1:
-            results = map(fit_well, self.production.T, pressure.T, initial_guess)
-        else:
-            results = Parallel(n_jobs=num_cores)(
-                delayed(fit_well)(prod, pressure, x0)
-                for prod, pressure, x0 in zip(self.production.T, pressure.T, initial_guess)
+        if self.constraint_axis == "injector" and self.constraints != "positive":
+            opts_perwell = self._fit_injector_constraints(
+                initial_guess, num_cores, kwargs, pressure
             )
+        else:
+            if num_cores == 1:
+                results = map(fit_well, self.production.T, pressure.T, initial_guess)
+            else:
+                results = Parallel(n_jobs=num_cores)(
+                    delayed(fit_well)(prod, pressure, x0)
+                    for prod, pressure, x0 in zip(self.production.T, pressure.T, initial_guess)
+                )
 
-        opts_perwell = [self._split_opts(r["x"]) for r in results]
+            opts_perwell = [self._split_opts(r["x"]) for r in results]
         gains_perwell, tau_perwell, gains_producer, tau_producer, gain_pressure = map(
             list, zip(*opts_perwell)
         )
@@ -873,8 +962,8 @@ class CrmCompensated(CRM):
                 q_hat[:, i] += q_primary(
                     production[:, i], time, gains_producer[i], tau_producer[i]
                 )
-                q_hat[:, i] += self.q_CRM(injection, time, gains[i, :], tau[i])
-                q_hat[:, i] += q_bhp(pressure[:, i], pressure, gains_pressure[i, :])
+            q_hat[:, i] += self.q_CRM(injection, time, gains[i, :], tau[i])
+            q_hat[:, i] += q_bhp(pressure[:, i], pressure, gains_pressure[i, :])
         return q_hat
 
     def _calculate_qhat(
@@ -916,7 +1005,7 @@ class CrmCompensated(CRM):
 
         # boundary setting
         if self.tau_selection == "per-pair":
-            tau[tau < 1e-10] = 1e-10
+            tau = np.maximum(tau, 1e-10)
         elif tau < 1e-10:
             tau = 1e-10
         tau_producer = max(tau_producer, 1e-10)
@@ -1067,63 +1156,7 @@ class CrmInjector(CRM):
         if initial_guess is None:
             initial_guess = self._get_initial_guess(random=random)
 
-        # Each producer block starts with one gain per injector, followed by
-        # time constants and optional primary parameters outside the balance.
-        n_prod = production.shape[1]
-        n_inj = injection.shape[1]
-        width = sum(self._opt_numbers())
-        balance = np.tile(np.eye(n_inj, width), n_prod)
-        lower = 1 if self.constraints == "sum-to-one" else 0
-        constraint = optimize.LinearConstraint(balance, lower, 1)
-        bounds, _ = self._get_bounds()
-
-        # Scale the objective to keep large field rates from overwhelming SLSQP.
-        scale = max(np.mean(production**2), 1.0)
-
-        per_pair = self.tau_selection == "per-pair"
-        standard_model = getattr(
-            self._calculate_qhat, "__func__", None
-        ) is CRM._calculate_qhat and self.q_CRM is (
-            q_CRM_perpair if per_pair else q_CRM_perproducer
-        )
-        if standard_model:
-            kwargs.setdefault("jac", True)
-        analytic = standard_model and kwargs.get("jac") is True
-
-        def well_error(params, rates):
-            if analytic:
-                return _core.crm_loss_gradient(
-                    params, rates, injection, time, per_pair, self.primary
-                )
-            predicted = self._calculate_qhat(params, rates, injection, time)
-            return np.sum((rates - predicted) ** 2)
-
-        def residual(x):
-            wells = zip(x.reshape(n_prod, width), production.T)
-            if num_cores == 1:
-                results = [well_error(params, rates) for params, rates in wells]
-            else:
-                results = parallel(delayed(well_error)(params, rates) for params, rates in wells)
-            if analytic:
-                losses, gradients = zip(*results)
-                return sum(losses) / scale, np.concatenate(gradients) / scale
-            return sum(results) / scale
-
-        with Parallel(n_jobs=num_cores, prefer="threads") as parallel:
-            result = optimize.minimize(
-                residual,
-                np.ravel(initial_guess),
-                bounds=bounds * n_prod,
-                constraints=constraint,
-                **kwargs,
-            )
-
-        totals = balance @ result.x
-        if not np.all((totals >= lower - 1e-6) & (totals <= 1 + 1e-6)):
-            msg = f"Injector gain constraints violated: {result.message}"
-            raise RuntimeError(msg)
-
-        opts_perwell = [self._split_opts(row) for row in result.x.reshape(n_prod, width)]
+        opts_perwell = self._fit_injector_constraints(initial_guess, num_cores, kwargs)
         gains_perwell, tau_perwell, gains_producer, tau_producer = map(list, zip(*opts_perwell))
 
         self.gains: NDArray = np.vstack(gains_perwell)
