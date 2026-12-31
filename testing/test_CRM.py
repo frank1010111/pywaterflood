@@ -4,6 +4,7 @@ from itertools import product
 
 import numpy as np
 import pytest
+from pywaterflood import _core
 from pywaterflood.crm import (
     CRM,
     CrmCompensated,
@@ -97,6 +98,51 @@ def test_q_primary(reservoir_simulation_data):
     pxg = production[0] * gain_producer
     summed_q = q.sum(0)
     assert np.allclose(pxg.argsort(), summed_q.argsort()), "Higher gains -> higher predictions"
+
+
+@pytest.mark.parametrize("per_pair", [True, False])
+@pytest.mark.parametrize("with_primary", [True, False])
+def test_crm_loss_gradient(per_pair, with_primary):
+    time = np.array([0.0, 2.0, 7.0, 8.5, 30.0])
+    production = np.array([3.0, 2.0, 6.0, 9.0, 4.0])
+    injection = np.array([[100.0, 40.0], [3, 0], [0, 5], [2, 7], [0, 0]])
+    taus = [4.0, 17.0] if per_pair else [4.0]
+    params = np.array([0.25, 0.6, *taus, *([0.9, 35.0] if with_primary else [])])
+
+    def objective(x):
+        if per_pair:
+            prediction = q_CRM_perpair(injection, time, x[:2], x[2:4])
+        else:
+            prediction = q_CRM_perproducer(injection, time, x[:2], x[2])
+        if with_primary:
+            prediction += q_primary(production, time, *x[-2:])
+        return np.sum((prediction - production) ** 2)
+
+    loss, gradient = _core.crm_loss_gradient(
+        params, production, injection, time, per_pair, with_primary
+    )
+    eps = 1e-5
+    numeric = [
+        (objective(params + h) - objective(params - h)) / (2 * eps)
+        for h in eps * np.eye(params.size)
+    ]
+    np.testing.assert_allclose(loss, objective(params), rtol=1e-13)
+    np.testing.assert_allclose(gradient, numeric, rtol=1e-6, atol=1e-8)
+
+
+@pytest.mark.parametrize("tau", [0.0, 1e-10])
+def test_crm_loss_gradient_tau_floor(tau):
+    time = np.array([0.0, 1e-10])
+    production = np.array([2.0, 3.0])
+    injection = np.array([[1.0], [4.0]])
+    params = np.array([0.5, tau, 0.7, tau])
+    original = params.copy()
+    loss, gradient = _core.crm_loss_gradient(params, production, injection, time, True, True)
+    expected = q_CRM_perpair(injection, time, params[:1], np.array([1e-10]))
+    expected += q_primary(production, time, 0.7, 1e-10)
+    np.testing.assert_allclose(loss, np.sum((expected - production) ** 2))
+    np.testing.assert_array_equal(gradient[[1, 3]], 0.0)
+    np.testing.assert_array_equal(params, original)
 
 
 def test_q_perpair_matches_convolution():
