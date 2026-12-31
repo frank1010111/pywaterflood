@@ -16,21 +16,21 @@ pub fn q_crm_perpair(
     gains: ArrayView1<'_, f64>,
     taus: ArrayView1<'_, f64>,
 ) -> Array1<f64> {
-    let n_t = time.raw_dim()[0];
-    let n_inj = gains.raw_dim()[0];
-    let mut convolve: Array2<f64> = Array2::zeros([n_t, n_inj]);
+    let mut rates = Array1::zeros(time.len());
+    for j in 0..gains.len() {
+        let tau = taus[j];
+        // The first observation uses the first interval but does not seed the history.
+        let first_decay = ((time[0] - time[1]) / tau).exp();
+        rates[0] += gains[j] * (1.0 - first_decay) * injection[[0, j]];
 
-    for j in 0..n_inj {
-        convolve[[0, j]] = (1.0 - ((time[0] - time[1]) / taus[j]).exp()) * injection[[0, j]];
-        for k in 1..n_t {
-            for m in 1..k + 1 {
-                let time_decay = (1.0 - ((time[m - 1] - time[m]) / taus[j]).exp())
-                    * ((time[m] - time[k]) / taus[j]).exp();
-                convolve[[k, j]] += time_decay * injection[[m, j]];
-            }
+        let mut response = 0.0;
+        for k in 1..time.len() {
+            let decay = ((time[k - 1] - time[k]) / tau).exp();
+            response = decay * response + (1.0 - decay) * injection[[k, j]];
+            rates[k] += gains[j] * response;
         }
     }
-    convolve.dot(&gains)
+    rates
 }
 
 pub fn q_bhp(
