@@ -669,7 +669,7 @@ class CRM:
             gain_producer = 0
             tau_producer = 1
         if self.tau_selection == "per-pair":
-            tau[tau < 1e-10] = 1e-10
+            tau = np.maximum(tau, 1e-10)
         elif tau < 1e-10:
             tau = 1e-10
         tau_producer = max(tau_producer, 1e-10)
@@ -1033,7 +1033,9 @@ class CrmInjector(CRM):
         random : bool
             whether to randomly initialize the gains
         **kwargs:
-            keyword arguments to pass to scipy.optimize fitting routine
+            Keyword arguments for scipy.optimize.minimize. Joint constrained fits
+            use an analytic gradient by default. Pass jac=None for finite differences
+            or supply a callable for a custom gradient.
 
         Returns
         ----------
@@ -1078,15 +1080,34 @@ class CrmInjector(CRM):
         # Scale the objective to keep large field rates from overwhelming SLSQP.
         scale = max(np.mean(production**2), 1.0)
 
+        per_pair = self.tau_selection == "per-pair"
+        standard_model = getattr(
+            self._calculate_qhat, "__func__", None
+        ) is CRM._calculate_qhat and self.q_CRM is (
+            q_CRM_perpair if per_pair else q_CRM_perproducer
+        )
+        if standard_model:
+            kwargs.setdefault("jac", True)
+        analytic = standard_model and kwargs.get("jac") is True
+
         def well_error(params, rates):
+            if analytic:
+                return _core.crm_loss_gradient(
+                    params, rates, injection, time, per_pair, self.primary
+                )
             predicted = self._calculate_qhat(params, rates, injection, time)
-            return np.sum((rates - predicted) ** 2) / scale
+            return np.sum((rates - predicted) ** 2)
 
         def residual(x):
             wells = zip(x.reshape(n_prod, width), production.T)
             if num_cores == 1:
-                return sum(well_error(params, rates) for params, rates in wells)
-            return sum(parallel(delayed(well_error)(params, rates) for params, rates in wells))
+                results = [well_error(params, rates) for params, rates in wells]
+            else:
+                results = parallel(delayed(well_error)(params, rates) for params, rates in wells)
+            if analytic:
+                losses, gradients = zip(*results)
+                return sum(losses) / scale, np.concatenate(gradients) / scale
+            return sum(results) / scale
 
         with Parallel(n_jobs=num_cores, prefer="threads") as parallel:
             result = optimize.minimize(

@@ -4,6 +4,7 @@ from itertools import product
 
 import numpy as np
 import pytest
+from pywaterflood import _core
 from pywaterflood.crm import (
     CRM,
     CrmCompensated,
@@ -14,6 +15,7 @@ from pywaterflood.crm import (
     q_primary,
     random_weights,
 )
+from scipy import optimize
 
 primary = (True, False)
 tau_selection = ("per-pair", "per-producer")
@@ -97,6 +99,68 @@ def test_q_primary(reservoir_simulation_data):
     pxg = production[0] * gain_producer
     summed_q = q.sum(0)
     assert np.allclose(pxg.argsort(), summed_q.argsort()), "Higher gains -> higher predictions"
+
+
+@pytest.mark.parametrize("per_pair", [True, False])
+@pytest.mark.parametrize("with_primary", [True, False])
+def test_crm_loss_gradient(per_pair, with_primary):
+    time = np.array([0.0, 2.0, 7.0, 8.5, 30.0])
+    production = np.array([3.0, 2.0, 6.0, 9.0, 4.0])
+    injection = np.array([[100.0, 40.0], [3, 0], [0, 5], [2, 7], [0, 0]])
+    taus = [4.0, 17.0] if per_pair else [4.0]
+    params = np.array([0.25, 0.6, *taus, *([0.9, 35.0] if with_primary else [])])
+
+    def objective(x):
+        if per_pair:
+            prediction = q_CRM_perpair(injection, time, x[:2], x[2:4])
+        else:
+            prediction = q_CRM_perproducer(injection, time, x[:2], x[2])
+        if with_primary:
+            prediction += q_primary(production, time, *x[-2:])
+        return np.sum((prediction - production) ** 2)
+
+    loss, gradient = _core.crm_loss_gradient(
+        params, production, injection, time, per_pair, with_primary
+    )
+    eps = 1e-5
+    numeric = [
+        (objective(params + h) - objective(params - h)) / (2 * eps)
+        for h in eps * np.eye(params.size)
+    ]
+    np.testing.assert_allclose(loss, objective(params), rtol=1e-13)
+    np.testing.assert_allclose(gradient, numeric, rtol=1e-6, atol=1e-8)
+
+
+@pytest.mark.parametrize("tau", [0.0, 1e-10])
+def test_crm_loss_gradient_tau_floor(tau):
+    time = np.array([0.0, 1e-10])
+    production = np.array([2.0, 3.0])
+    injection = np.array([[1.0], [4.0]])
+    params = np.array([0.5, tau, 0.7, tau])
+    original = params.copy()
+    loss, gradient = _core.crm_loss_gradient(params, production, injection, time, True, True)
+    expected = q_CRM_perpair(injection, time, params[:1], np.array([1e-10]))
+    expected += q_primary(production, time, 0.7, 1e-10)
+    np.testing.assert_allclose(loss, np.sum((expected - production) ** 2))
+    np.testing.assert_array_equal(gradient[[1, 3]], 0.0)
+    np.testing.assert_array_equal(params, original)
+
+
+def test_q_perpair_matches_convolution():
+    """Compare the recurrence with the direct injection history on an irregular grid."""
+    time = np.array([0.0, 2.0, 7.0, 8.5, 30.0])
+    injection = np.array([[100.0, 40.0], [3, 0], [0, 5], [2, 7], [0, 0]])
+    gains = np.array([0.25, 0.6])
+    taus = np.array([4.0, 17.0])
+    weights = 1 - np.exp(-np.diff(time)[:, None] / taus)
+    expected = np.empty_like(time)
+    expected[0] = (weights[0] * injection[0]) @ gains
+    for k in range(1, len(time)):
+        decay = np.exp((time[1 : k + 1, None] - time[k]) / taus)
+        expected[k] = (weights[:k] * injection[1 : k + 1] * decay).sum(axis=0) @ gains
+
+    actual = q_CRM_perpair(injection, time, gains, taus)
+    np.testing.assert_allclose(actual, expected, rtol=1e-13)
 
 
 def test_q_perpair(reservoir_simulation_data):
@@ -557,12 +621,13 @@ def test_injector_gain_allocation(tau_selection, constraint, total):
 
 
 @pytest.mark.parametrize("constraint", ["sum-to-one", "up-to one"])
-def test_injector_gain_limits(constraint):
+@pytest.mark.parametrize("num_cores", [1, 2])
+def test_injector_gain_limits(constraint, num_cores):
     time = np.arange(20.0)
     injection = np.column_stack((time % 2, time % 3))
     production = np.full((time.size, 3), 2.0)
     crm = CrmInjector(True, "per-pair", constraint)
-    crm.fit(production, injection, time)
+    crm.fit(production, injection, time, num_cores=num_cores)
     assert np.all(crm.gains >= 0)
     totals = crm.gains.sum(axis=0)
     if constraint == "sum-to-one":
@@ -589,3 +654,67 @@ def test_injector_rejects_infeasible_fit():
             initial_guess=guess,
             options={"maxiter": 0},
         )
+
+
+@pytest.mark.parametrize("constraint", ["sum-to-one", "up-to one"])
+@pytest.mark.parametrize("with_primary", [True, False])
+@pytest.mark.parametrize("selection", tau_selection)
+def test_injector_analytic_fit(monkeypatch, constraint, with_primary, selection):
+    minimize = optimize.minimize
+    results = []
+
+    def record_fit(*args, **kwargs):
+        result = minimize(*args, **kwargs)
+        assert result.success, result.message
+        results.append(result)
+        return result
+
+    monkeypatch.setattr(optimize, "minimize", record_fit)
+    time = np.arange(20.0)
+    injection = np.column_stack((time % 2, time % 3)) * 10
+    production = injection @ np.array([[0.4, 0.6], [0.7, 0.3]]) + 1
+    width = 2 + (2 if selection == "per-pair" else 1) + 2 * with_primary
+    guess = np.full((2, width), 0.5)
+    totals = []
+    for kwargs in ({}, {"jac": None}):
+        crm = CrmInjector(with_primary, selection, constraint)
+        crm.fit(
+            production,
+            injection,
+            time,
+            initial_guess=guess,
+            options={"ftol": 1e-10, "maxiter": 300},
+            **kwargs,
+        )
+        totals.append(crm.gains.sum(axis=0))
+
+    analytic, numeric = results
+    assert analytic.nfev < numeric.nfev
+    np.testing.assert_allclose(analytic.fun, numeric.fun, atol=1e-6)
+    np.testing.assert_allclose(totals[0], totals[1], atol=1e-4)
+
+
+def test_injector_custom_gradient():
+    calls = []
+
+    def jac(x):
+        calls.append(x.copy())
+        return np.zeros_like(x)
+
+    time = np.arange(5.0)
+    rates = np.ones((time.size, 1))
+    crm = CrmInjector(True, "per-pair", "sum-to-one")
+    crm.fit(rates, rates, time, initial_guess=np.ones((1, 4)), jac=jac)
+    assert calls
+
+
+def test_injector_custom_response_fallback():
+    crm = CrmInjector(False, "per-pair", "up-to one")
+
+    def custom_response(injection, _time, gains, _taus):
+        return 2 * injection @ gains
+
+    crm.q_CRM = custom_response
+    rates = np.ones((5, 1))
+    crm.fit(rates, rates, np.arange(5.0))
+    np.testing.assert_allclose(crm.gains, 0.5, atol=1e-6)
