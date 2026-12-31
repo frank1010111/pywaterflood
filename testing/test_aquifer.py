@@ -49,7 +49,7 @@ def test_effective_radius_checks(var, invalid_arg):
 
 
 @pytest.mark.parametrize("method", ["marsal-walsh", "klins"])
-def test_water_aquifer_prod(method: Literal["marsal-walsh"] | Literal["klins"]):
+def test_water_aquifer_prod(method: Literal["marsal-walsh", "klins"]):
     n_times = 20
     t_d = np.arange(n_times, dtype=np.float64)
     delta_pressure = np.random.default_rng(3245).normal(0, 0.25, n_times)
@@ -64,7 +64,7 @@ def test_water_aquifer_prod(method: Literal["marsal-walsh"] | Literal["klins"]):
 
 
 @pytest.mark.parametrize("method", ["marsal-walsh", "klins"])
-def test_water_dimensionless(method: Literal["marsal-walsh"] | Literal["klins"]):
+def test_water_dimensionless(method: Literal["marsal-walsh", "klins"]):
     t_d = 5
     r_ed_infinite = 1e9
     wd_finite = water_dimensionless(t_d, r_ed_infinite, method)
