@@ -99,6 +99,23 @@ def test_q_primary(reservoir_simulation_data):
     assert np.allclose(pxg.argsort(), summed_q.argsort()), "Higher gains -> higher predictions"
 
 
+def test_q_perpair_matches_convolution():
+    """Compare the recurrence with the direct injection history on an irregular grid."""
+    time = np.array([0.0, 2.0, 7.0, 8.5, 30.0])
+    injection = np.array([[100.0, 40.0], [3, 0], [0, 5], [2, 7], [0, 0]])
+    gains = np.array([0.25, 0.6])
+    taus = np.array([4.0, 17.0])
+    weights = 1 - np.exp(-np.diff(time)[:, None] / taus)
+    expected = np.empty_like(time)
+    expected[0] = (weights[0] * injection[0]) @ gains
+    for k in range(1, len(time)):
+        decay = np.exp((time[1 : k + 1, None] - time[k]) / taus)
+        expected[k] = (weights[:k] * injection[1 : k + 1] * decay).sum(axis=0) @ gains
+
+    actual = q_CRM_perpair(injection, time, gains, taus)
+    np.testing.assert_allclose(actual, expected, rtol=1e-13)
+
+
 def test_q_perpair(reservoir_simulation_data):
     "Secondary production."
     injection, production, time = reservoir_simulation_data
