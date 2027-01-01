@@ -183,9 +183,9 @@ checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
 name = "peroxide"
-version = "0.43.1"
+version = "0.43.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65e53ac2d2508832ad56701186457573a07b0434487808c5a0b1cb9a1dbe7a87"
+checksum = "d9adcd00e93c8185b6c6826b4d970be6a1d544f743a44a88596a9ec11a1ec2f0"
 dependencies = [
  "anyhow",
  "matrixmultiply",
