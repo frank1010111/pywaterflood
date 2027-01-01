@@ -61,9 +61,9 @@ checksum = "fc0fef456e4baa96da950455cd02c081ca953b141298e41db3fc7e36b1da849c"
 
 [[package]]
 name = "lambert_w"
-version = "1.2.34"
+version = "2.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5f0846ee4f0299ca4c5b9ca06ff55cf88b3430a763bf591474cc734479c9b24"
+checksum = "ea99f0e8989cb682ffcb9764e61d9dcf4cace84d693f66befb637fec63b79db5"
 dependencies = [
  "num-complex",
  "num-traits",
@@ -249,9 +249,9 @@ dependencies = [
 
 [[package]]
 name = "puruspe"
-version = "0.4.4"
+version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2c9d62b4ad8b456f2ac8a171567bd475cae8cecd53ff5a46fce4f261eef17648"
+checksum = "102ada88d7c83bc92a9858c1d2afae682763f2d2acc4fa237abee55f5f8dde9f"
 dependencies = [
  "lambert_w",
  "num-complex",
