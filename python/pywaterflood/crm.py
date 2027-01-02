@@ -6,6 +6,12 @@ cases, the best performance comes from selecting
 :code:`CRM(primary=True, tau_selection="per-pair", constraints="up-to one")`.
 In the literature, this is referred to as CRM-IP (injector producer).
 
+The example caps individual gains. To cap the total allocation from each
+injector across all producers, use
+``CRM(constraints="sum up-to one", constraint_axis="injector")``.
+Check the fitted totals with ``model.gains.sum(axis=0)`` for injectors
+or ``model.gains.sum(axis=1)`` for producers.
+
 If the data is too sparse, then change ``tau_selection`` to "per-producer".
 This reduces the number of variables to fit by nearly half by using only one
 time constant for all well connections influencing a producer. This is referred
@@ -272,13 +278,15 @@ class CRM:
             shape: (n_time)
         initial_guess : NDArray
             initial guesses for gains, taus, primary production contribution
-            shape: (len(guess), n_producers)
+            shape: (n_producers, parameters_per_producer)
         num_cores : int
             number of cores to run fitting procedure on, defaults to 1
         random : bool
             whether to randomly initialize the gains
-        **kwargs:
-            keyword arguments to pass to scipy.optimize fitting routine
+        **kwargs : dict
+            Keyword arguments for scipy.optimize.minimize. Joint injector fits
+            use analytic gradients for built-in responses by default. Pass
+            ``jac=None`` for finite differences or supply a custom gradient.
 
         Returns
         ----------
@@ -1059,7 +1067,8 @@ class CrmInjector(CRM):
     """CRM with constraint_axis="injector".
 
     Use "sum up-to one" to cap each injector's total allocation at one.
-    "up-to one" caps each individual gain.
+    Since v0.4.0, the meaning of "up-to one" has changed. It now caps
+    each individual gain.
     """
 
     def __init__(
