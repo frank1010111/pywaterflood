@@ -615,7 +615,8 @@ class TestPredictCompensated:
 
 @pytest.mark.parametrize("tau_selection", tau_selection)
 @pytest.mark.parametrize(
-    ("constraint", "total"), [("sum-to-one", 1.0), ("up-to one", 0.7), ("positive", 1.4)]
+    ("constraint", "total"),
+    [("sum-to-one", 1.0), ("sum up-to one", 0.7), ("up-to one", 1.2), ("positive", 1.4)],
 )
 def test_injector_gain_allocation(tau_selection, constraint, total):
     time = np.arange(20.0)
@@ -630,7 +631,7 @@ def test_injector_gain_allocation(tau_selection, constraint, total):
     np.testing.assert_allclose(crm.gains[:, 0], gains, atol=1e-3)
 
 
-@pytest.mark.parametrize("constraint", ["sum-to-one", "up-to one"])
+@pytest.mark.parametrize("constraint", ["sum-to-one", "sum up-to one"])
 @pytest.mark.parametrize("num_cores", [1, 2])
 def test_injector_gain_limits(constraint, num_cores):
     time = np.arange(20.0)
@@ -648,7 +649,7 @@ def test_injector_gain_limits(constraint, num_cores):
 
 def test_injector_reservoir_limits(reservoir_simulation_data):
     injection, production, time = reservoir_simulation_data
-    crm = CrmInjector(constraints="up-to one")
+    crm = CrmInjector(constraints="sum up-to one")
     crm.fit(production[:30], injection[:30], time[:30])
     assert np.all(crm.gains.sum(axis=0) <= 1 + 1e-6)
 
@@ -666,7 +667,7 @@ def test_injector_rejects_infeasible_fit():
         )
 
 
-@pytest.mark.parametrize("constraint", ["sum-to-one", "up-to one"])
+@pytest.mark.parametrize("constraint", ["sum-to-one", "sum up-to one"])
 @pytest.mark.parametrize("with_primary", [True, False])
 @pytest.mark.parametrize("selection", tau_selection)
 def test_injector_analytic_fit(monkeypatch, constraint, with_primary, selection):
@@ -719,7 +720,7 @@ def test_injector_custom_gradient():
 
 
 def test_injector_custom_response_fallback():
-    crm = CrmInjector(False, "per-pair", "up-to one")
+    crm = CrmInjector(False, "per-pair", "sum up-to one")
 
     def custom_response(injection, _time, gains, _taus):
         return 2 * injection @ gains
@@ -730,7 +731,7 @@ def test_injector_custom_response_fallback():
     np.testing.assert_allclose(crm.gains, 0.5, atol=1e-6)
 
 
-@pytest.mark.parametrize(("constraint", "total"), [("sum-to-one", 1.0), ("up-to one", 0.7)])
+@pytest.mark.parametrize(("constraint", "total"), [("sum-to-one", 1.0), ("sum up-to one", 0.7)])
 @pytest.mark.parametrize("selection", tau_selection)
 @pytest.mark.parametrize("with_primary", primary)
 def test_compensated_injector_balance(constraint, total, selection, with_primary):
@@ -783,3 +784,22 @@ def test_compensated_analytic_fit(monkeypatch, axis):
 
     assert evaluations[0] < evaluations[1]
     np.testing.assert_allclose(losses[0], losses[1], atol=1e-6)
+
+
+@pytest.mark.parametrize("model", [CRM, CrmCompensated])
+@pytest.mark.parametrize("axis", ["producer", "injector"])
+@pytest.mark.parametrize("constraint", ["up-to one", "sum up-to one"])
+def test_gain_caps(model, axis, constraint):
+    time = np.arange(20.0)
+    injection = np.column_stack((time % 2, time % 3))
+    production = np.repeat((2 * injection.sum(axis=1))[:, None], 3, axis=1)
+    crm = model(False, constraints=constraint, constraint_axis=axis)
+    crm.q_CRM = lambda injection, _time, gains, _taus: injection @ gains
+    pressure = [np.ones_like(production)] if model is CrmCompensated else []
+    crm.fit(production, *pressure, injection, time)
+    if constraint == "up-to one":
+        np.testing.assert_allclose(crm.gains, 1, atol=1e-6)
+    else:
+        np.testing.assert_allclose(
+            crm.gains.sum(axis=1 if axis == "producer" else 0), 1, atol=1e-6
+        )
