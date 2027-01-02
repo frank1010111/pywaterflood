@@ -6,6 +6,12 @@ cases, the best performance comes from selecting
 :code:`CRM(primary=True, tau_selection="per-pair", constraints="up-to one")`.
 In the literature, this is referred to as CRM-IP (injector producer).
 
+The example caps individual gains. To cap the total allocation from each
+injector across all producers, use
+``CRM(constraints="sum up-to one", constraint_axis="injector")``.
+Check the fitted totals with ``model.gains.sum(axis=0)`` for injectors
+or ``model.gains.sum(axis=1)`` for producers.
+
 If the data is too sparse, then change ``tau_selection`` to "per-producer".
 This reduces the number of variables to fit by nearly half by using only one
 time constant for all well connections influencing a producer. This is referred
@@ -191,16 +197,13 @@ class CRM:
         How many tau values to select
             - If 'per-pair', fit tau for each producer-injector pair
             - If 'per-producer', fit tau for each producer (CRMP model)
-    constraints : str
-        How to constrain the gains
-            * If 'up-to one' (default), let gains vary from 0 (no connection) to 1 \
-           (all injection goes to producer)
-            * If 'positive', require each gain to be positive \
-                (It is unlikely to go negative in real life)
-            * If 'sum-to-one', require the gains for each injector to sum to one \
-                            (all production accounted for)
-            * If 'sum-to-one injector' (not implemented), require each injector's \
-                gains to sum to one (all injection accounted for)
+    constraints : {"positive", "up-to one", "sum up-to one", "sum-to-one"}, default "positive"
+        All injection gains are nonnegative. "positive" has no upper bound.
+        "up-to one" caps each gain at one. "sum up-to one" caps each sum
+        at one, while "sum-to-one" requires each sum to equal one.
+    constraint_axis : {"producer", "injector"}, default "producer"
+        Sum each producer row or each injector column. Injector sums require
+        fitting producers jointly. Individual bounds ignore this setting.
 
     Examples
     ----------
@@ -218,6 +221,8 @@ class CRM:
         primary: bool = True,
         tau_selection: str = "per-pair",
         constraints: str = "positive",
+        *,
+        constraint_axis: str = "producer",
     ):
         """Initialize CRM with appropriate settings."""
         if not isinstance(primary, bool):
@@ -227,12 +232,17 @@ class CRM:
         valid_constraints = (
             "positive",
             "up-to one",
+            "sum up-to one",
             "sum-to-one",
             "sum-to-one injector",
         )
         if constraints not in valid_constraints:
             msg = f"Constraint must be one of {valid_constraints}, not {constraints}."
             raise ValueError(msg)
+        if constraint_axis not in ("producer", "injector"):
+            msg = "constraint_axis must be 'producer' or 'injector'"
+            raise ValueError(msg)
+        self.constraint_axis = constraint_axis
         self.constraints = constraints
         self.tau_selection = tau_selection
         if tau_selection == "per-pair":
@@ -268,13 +278,15 @@ class CRM:
             shape: (n_time)
         initial_guess : NDArray
             initial guesses for gains, taus, primary production contribution
-            shape: (len(guess), n_producers)
+            shape: (n_producers, parameters_per_producer)
         num_cores : int
             number of cores to run fitting procedure on, defaults to 1
         random : bool
             whether to randomly initialize the gains
-        **kwargs:
-            keyword arguments to pass to scipy.optimize fitting routine
+        **kwargs : dict
+            Keyword arguments for scipy.optimize.minimize. Joint injector fits
+            use analytic gradients for built-in responses by default. Pass
+            ``jac=None`` for finite differences or supply a custom gradient.
 
         Returns
         ----------
@@ -296,8 +308,29 @@ class CRM:
         self.injection = injection
         self.time = time
 
-        if not initial_guess:
+        if initial_guess is None:
             initial_guess = self._get_initial_guess(random=random)
+        if self._joint_fit:
+            opts_perwell = self._fit_injector_constraints(initial_guess, num_cores, kwargs)
+        else:
+            opts_perwell = self._fit_producers(initial_guess, num_cores, kwargs)
+        gains_perwell, tau_perwell, gains_producer, tau_producer = map(list, zip(*opts_perwell))
+
+        self.gains: NDArray = np.vstack(gains_perwell)
+        self.tau: NDArray = np.vstack(tau_perwell)
+        self.gains_producer = np.array(gains_producer)
+        self.tau_producer = np.array(tau_producer)
+        return self
+
+    @property
+    def _joint_fit(self):
+        return self.constraint_axis == "injector" and self.constraints in (
+            "sum up-to one",
+            "sum-to-one",
+        )
+
+    def _fit_producers(self, initial_guess, num_cores, kwargs):
+        injection, time = self.injection, self.time
         bounds, constraints = self._get_bounds()
 
         def fit_well(production, x0):
@@ -323,14 +356,7 @@ class CRM:
                 delayed(fit_well)(p, x0) for p, x0 in zip(self.production.T, initial_guess)
             )
 
-        opts_perwell = [self._split_opts(r["x"]) for r in results]
-        gains_perwell, tau_perwell, gains_producer, tau_producer = map(list, zip(*opts_perwell))
-
-        self.gains: NDArray = np.vstack(gains_perwell)
-        self.tau: NDArray = np.vstack(tau_perwell)
-        self.gains_producer = np.array(gains_producer)
-        self.tau_producer = np.array(tau_producer)
-        return self
+        return [self._split_opts(r["x"]) for r in results]
 
     def predict(self, injection=None, time=None, connections=None, production=None):
         """Predict production for a trained model.
@@ -684,14 +710,17 @@ class CRM:
         if self.constraints == "positive":
             bounds = ((0, np.inf),) * n
             constraints_optimizer = ()  # type: tuple | dict
-        elif self.constraints == "sum-to-one":
+        elif self.constraints in ("sum-to-one", "sum up-to one"):
             bounds = ((0, np.inf),) * n
 
             def constrain(x):
                 x = x[:n_inj]
-                return np.sum(x) - 1
+                return 1 - np.sum(x)
 
-            constraints_optimizer = {"type": "eq", "fun": constrain}
+            constraints_optimizer = {
+                "type": "eq" if self.constraints == "sum-to-one" else "ineq",
+                "fun": constrain,
+            }
         elif self.constraints == "up-to one":
             lb = np.full(n, 0)
             ub = np.full(n, np.inf)
@@ -754,15 +783,13 @@ class CrmCompensated(CRM):
     tau_selection : {"per-pair", "per-producer"}, default "per-pair"
         Fit a time constant for each injector-producer pair or share one
         time constant across all injectors feeding a producer.
-    constraints : {"positive", "up-to one", "sum-to-one"}, default "positive"
-        All gains are nonnegative. With ``"positive"``, gains have no upper
-        bound and producers are fitted independently on either axis.
+    constraints : {"positive", "up-to one", "sum up-to one", "sum-to-one"}, default "positive"
+        All injection gains are nonnegative. "positive" has no upper bound.
+        "up-to one" caps each gain at one. "sum up-to one" caps each sum
+        at one, while "sum-to-one" requires each sum to equal one.
     constraint_axis : {"producer", "injector"}, default "producer"
-        On the producer axis, ``"up-to one"`` caps each gain at one and
-        ``"sum-to-one"`` makes each producer row sum to one.
-        On the injector axis, fit producers jointly so each injector column
-        sums to at most one or exactly one, respectively. Only injection
-        gains enter the balance.
+        Sum each producer row or each injector column. Injector sums require
+        fitting producers jointly. Individual bounds ignore this setting.
 
     Examples
     --------
@@ -770,21 +797,6 @@ class CrmCompensated(CRM):
 
     After fitting, inspect ``model.gains.sum(axis=0)`` for injector totals.
     """
-
-    def __init__(
-        self,
-        primary: bool = True,
-        tau_selection: str = "per-pair",
-        constraints: str = "positive",
-        *,
-        constraint_axis: str = "producer",
-    ):
-        """Select the gain constraint axis for pressure-compensated fits."""
-        super().__init__(primary, tau_selection, constraints)
-        if constraint_axis not in ("producer", "injector"):
-            msg = "constraint_axis must be 'producer' or 'injector'"
-            raise ValueError(msg)
-        self.constraint_axis = constraint_axis
 
     def fit(
         self,
@@ -839,7 +851,7 @@ class CrmCompensated(CRM):
 
         if initial_guess is None:
             initial_guess = self._get_initial_guess(random=random)
-        if self.constraint_axis == "injector" and self.constraints != "positive":
+        if self._joint_fit:
             opts_perwell = self._fit_injector_constraints(
                 initial_guess, num_cores, kwargs, pressure
             )
@@ -1052,33 +1064,11 @@ class CrmCompensated(CRM):
 
 
 class CrmInjector(CRM):
-    """Capacitance-resistance model where there are injector, rather than producer, constraints.
+    """CRM with constraint_axis="injector".
 
-    CRM uses a physics-inspired mass balance approach to explain production for
-    waterfloods. It treats each injector-producer well pair as a system
-    with mass input, output, and pressure related to the mass balance.
-    Several versions exist and can be selected from the arguments.
-
-    The default arguments give the best results for most scenarios, but they
-    can be sub-optimal if there is insufficient data, and they run slower than
-    models with more simplifying assumptions.
-
-    Args
-    ----------
-    primary : bool
-        Whether to model primary production (True is strongly recommended)
-    tau_selection : str
-        How many tau values to select
-            - If 'per-pair', fit tau for each producer-injector pair
-            - If 'per-producer', fit tau for each producer (CRMP model)
-    constraints : str
-        Gains are nonnegative. 'positive' (default) leaves totals unrestricted.
-        For each injector, 'up-to one' caps the sum across producers at one,
-        and 'sum-to-one' requires that sum to equal one.
-
-    Examples
-    ----------
-    >>> crm = CrmInjector(True, "per-pair", "sum-to-one")
+    Use "sum up-to one" to cap each injector's total allocation at one.
+    Since v0.4.0, the meaning of "up-to one" has changed. It now caps
+    each individual gain.
     """
 
     def __init__(
@@ -1087,101 +1077,7 @@ class CrmInjector(CRM):
         tau_selection: str = "per-pair",
         constraints: str = "positive",
     ):
-        """Initialize CRM with appropriate settings."""
-        if not isinstance(primary, bool):
-            msg = "primary must be a boolean"
-            raise TypeError(msg)
-        self.primary = primary
-        if constraints not in (
-            "positive",
-            "up-to one",
-            "sum-to-one",
-        ):
-            msg = f"Constraints must be one of ('positive', 'up-to one', 'sum-to-one'), not {constraints}"
-            raise ValueError(msg)
-        self.constraints = constraints
-        self.tau_selection = tau_selection
-        if tau_selection == "per-pair":
-            self.q_CRM = q_CRM_perpair
-        elif tau_selection == "per-producer":
-            self.q_CRM = q_CRM_perproducer
-        else:
-            msg = f'tau_selection must be one of ("per-pair","per-producer"), not {tau_selection}'
-            raise ValueError(msg)
-
-    def fit(
-        self,
-        production: NDArray,
-        injection: NDArray,
-        time: NDArray,
-        initial_guess: NDArray = None,
-        num_cores: int = 1,
-        random: bool = False,
-        **kwargs,
-    ):
-        """Build a CRM model from the production and injection data.
-
-        Args
-        ----------
-        production : NDArray
-            production rates for each time period,
-            shape: (n_time, n_producers)
-        injection : NDArray
-            injection rates for each time period,
-            shape: (n_time, n_injectors)
-        time : NDArray
-            relative time for each rate measurement, starting from 0,
-            shape: (n_time)
-        initial_guess : NDArray
-            initial guesses for gains, taus, primary production contribution
-            shape: (n_producers, parameters_per_producer)
-        num_cores : int
-            number of cores to run fitting procedure on, defaults to 1
-        random : bool
-            whether to randomly initialize the gains
-        **kwargs:
-            Keyword arguments for scipy.optimize.minimize. Joint constrained fits
-            use an analytic gradient by default. Pass jac=None for finite differences
-            or supply a callable for a custom gradient.
-
-        Returns
-        ----------
-        self: trained model
-
-        Example
-        -------
-        >>> gh_url = (
-        ...     "https://raw.githubusercontent.com/frank1010111/pywaterflood/master/testing/data/"
-        ... )
-        >>> prod = pd.read_csv(gh_url + "production.csv", header=None).values
-        >>> inj = pd.read_csv(gh_url + "injection.csv", header=None).values
-        >>> time = pd.read_csv(gh_url + "time.csv", header=None).values[:, 0]
-        >>> crm = CrmInjector(True, "per-pair", "up-to one")
-        >>> crm.fit(prod, inj, time)
-        """
-        if initial_guess is not None:
-            initial_guess = np.asarray(initial_guess).tolist()
-        if self.constraints == "positive":
-            return super().fit(
-                production, injection, time, initial_guess, num_cores, random, **kwargs
-            )
-
-        _validate_inputs(production, injection, time)
-        self.production = production
-        self.injection = injection
-        self.time = time
-
-        if initial_guess is None:
-            initial_guess = self._get_initial_guess(random=random)
-
-        opts_perwell = self._fit_injector_constraints(initial_guess, num_cores, kwargs)
-        gains_perwell, tau_perwell, gains_producer, tau_producer = map(list, zip(*opts_perwell))
-
-        self.gains: NDArray = np.vstack(gains_perwell)
-        self.tau: NDArray = np.vstack(tau_perwell)
-        self.gains_producer = np.array(gains_producer)
-        self.tau_producer = np.array(tau_producer)
-        return self
+        super().__init__(primary, tau_selection, constraints, constraint_axis="injector")
 
 
 def _validate_inputs(

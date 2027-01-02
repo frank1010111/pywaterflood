@@ -38,6 +38,25 @@ def tests(session: nox.Session) -> None:
     )
 
 
+@nox.session
+def notebooks(session: nox.Session) -> None:
+    """Execute the user guide from clean kernels without changing source notebooks."""
+    session.install(".[docs]", "ipykernel", "nbconvert")
+    notebooks = sorted(Path("docs/user-guide").glob("*.ipynb"))
+    if not notebooks:
+        session.error("No user guide notebooks found")
+    session.run(
+        "jupyter",
+        "nbconvert",
+        "--execute",
+        "--to=notebook",
+        "--ExecutePreprocessor.timeout=300",
+        "--ExecutePreprocessor.kernel_name=python3",
+        "--output-dir=docs/_build/executed",
+        *map(str, notebooks),
+    )
+
+
 @nox.session(reuse_venv=True)
 def docs(session: nox.Session) -> None:
     """
