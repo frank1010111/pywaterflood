@@ -14,4 +14,5 @@ def crm_loss_gradient(
     per_pair: bool,
     primary: bool,
     pressure: tuple[NDArray, NDArray] | None = None,
+    producer_shutins: bool = False,
 ) -> tuple[float, NDArray]: ...
