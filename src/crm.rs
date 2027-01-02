@@ -44,6 +44,7 @@ pub fn crm_loss_gradient(
     per_pair: bool,
     primary: bool,
     pressure: Option<(ArrayView1<'_, f64>, ArrayView2<'_, f64>)>,
+    producer_shutins: bool,
 ) -> Result<(f64, Array1<f64>), &'static str> {
     const TAU_FLOOR: f64 = 1e-10;
     let n = injection.ncols();
@@ -112,6 +113,10 @@ pub fn crm_loss_gradient(
                     predicted += params[pressure_idx + j] * pressure_diff[j];
                 }
             }
+        }
+        // Keep the injection response and its sensitivity evolving through shut-ins.
+        if producer_shutins && production[k] == 0.0 {
+            continue;
         }
         let error = predicted - production[k];
         loss += error * error;
