@@ -1,6 +1,6 @@
 name: Build and upload to PyPI
 
-# Build on every branch push, tag push, and pull request change:
+# Build for master, pull requests targeting master, and published releases.
 on:
   push:
     branches:
@@ -38,8 +38,9 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: cibw-wheels-${{ matrix.os }}-${{ strategy.job-index }}
+          name: dist-wheels-${{ matrix.os }}-${{ strategy.job-index }}
           path: ./wheelhouse/*.whl
+          if-no-files-found: error
 
   build:
     name: Build source distribution
@@ -54,7 +55,9 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
+          name: dist-sdist
           path: dist/
+          if-no-files-found: error
 
   upload_testpypi:
     needs: [build, build_wheels]
@@ -65,9 +68,8 @@ jobs:
       - name: get artifacts
         uses: actions/download-artifact@v4
         with:
-          # unpacks default artifact into dist/
-          # if `name: artifact` is omitted, the action will create extra parent dir
-          name: artifact
+          pattern: dist-*
+          merge-multiple: true
           path: dist
 
       - name: Check wheel contents
@@ -93,9 +95,8 @@ jobs:
       - name: get artifacts
         uses: actions/download-artifact@v4
         with:
-          # unpacks default artifact into dist/
-          # if `name: artifact` is omitted, the action will create extra parent dir
-          name: artifact
+          pattern: dist-*
+          merge-multiple: true
           path: dist
 
       - run: pipx run twine check dist/*
