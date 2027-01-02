@@ -19,6 +19,7 @@
 
 ### Added
 
+- Set `producer_shutins=True` to ignore zero production rates for each producer during CRM fitting. [#69](https://github.com/frank1010111/pywaterflood/issues/69)
 - Added `koval_factor` and `fractional_flow` in `pywaterflood.koval` and a
   [water cut tutorial](https://github.com/frank1010111/pywaterflood/blob/master/docs/user-guide/koval.ipynb).
   [#164](https://github.com/frank1010111/pywaterflood/pull/164)

@@ -8,6 +8,7 @@ New users should start with {doc}`7-minutes-to-pywaterflood`.
 :maxdepth: 1
 7-minutes-to-pywaterflood.ipynb
 choosing-crm.ipynb
+producer-shutins.ipynb
 multiwell-productivity-index.ipynb
 buckley-leverett.ipynb
 koval.ipynb

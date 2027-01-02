@@ -104,9 +104,10 @@ def test_q_primary(reservoir_simulation_data):
 @pytest.mark.parametrize("per_pair", [True, False])
 @pytest.mark.parametrize("with_primary", [True, False])
 @pytest.mark.parametrize("compensated", [True, False])
-def test_crm_loss_gradient(per_pair, with_primary, compensated):
+@pytest.mark.parametrize("shutins", [False, True])
+def test_crm_loss_gradient(per_pair, with_primary, compensated, shutins):
     time = np.array([0.0, 2.0, 7.0, 8.5, 30.0])
-    production = np.array([3.0, 2.0, 6.0, 9.0, 4.0])
+    production = np.array([3.0, 2.0, 0.0, 9.0, 4.0])
     injection = np.array([[100.0, 40.0], [3, 0], [0, 5], [2, 7], [0, 0]])
     taus = [4.0, 17.0] if per_pair else [4.0]
     params = np.array([0.25, 0.6, *taus, *([0.9, 35.0] if with_primary else [])])
@@ -127,10 +128,13 @@ def test_crm_loss_gradient(per_pair, with_primary, compensated):
             prediction += q_primary(production, time, *x[start : start + 2])
         if pressure is not None:
             prediction += q_bhp(*pressure, x[-2:])
-        return np.sum((prediction - production) ** 2)
+        error = prediction - production
+        if shutins:
+            error[production == 0] = 0
+        return np.sum(error**2)
 
     loss, gradient = _core.crm_loss_gradient(
-        params, production, injection, time, per_pair, with_primary, pressure
+        params, production, injection, time, per_pair, with_primary, pressure, shutins
     )
     eps = 1e-5
     numeric = [
@@ -803,3 +807,43 @@ def test_gain_caps(model, axis, constraint):
         np.testing.assert_allclose(
             crm.gains.sum(axis=1 if axis == "producer" else 0), 1, atol=1e-6
         )
+
+
+@pytest.mark.parametrize("model", [CRM, CrmCompensated, CrmInjector])
+def test_producer_shutins_requires_boolean(model):
+    assert model().producer_shutins is False
+    with pytest.raises(TypeError, match="producer_shutins must be a boolean"):
+        model(producer_shutins="False")
+
+
+@pytest.mark.parametrize("model", [CRM, CrmCompensated, CrmInjector])
+@pytest.mark.parametrize("finite_difference", [False, True])
+def test_producer_shutins(model, finite_difference):
+    time = np.arange(16.0)
+    injection = (1 + time % 3)[:, None]
+    response = q_CRM_perpair(injection, time, np.ones(1), np.ones(1))
+    expected = response[:, None] * [0.4, 0.5]
+    production = expected.copy()
+    production[3:9, 0] = 0
+    production[10:14, 1] = 0
+    pressure = [np.ones_like(production)] if model is CrmCompensated else []
+    guess = np.array([[0.3, 1.0], [0.6, 1.0]])
+    if pressure:
+        guess = np.pad(guess, ((0, 0), (0, 2)))
+    options = {"jac": None} if finite_difference else {}
+    for shutins in (True, False):
+        crm = model(primary=False, constraints="sum up-to one", producer_shutins=shutins)
+        crm.fit(
+            production,
+            *pressure,
+            injection,
+            time,
+            initial_guess=guess.copy(),
+            options={"ftol": 1e-12},
+            **options,
+        )
+        if shutins:
+            np.testing.assert_allclose(crm.predict(), expected, atol=1e-6)
+            np.testing.assert_allclose(crm.residual(), production - expected, atol=1e-6)
+        else:
+            assert not np.allclose(crm.predict(), expected)

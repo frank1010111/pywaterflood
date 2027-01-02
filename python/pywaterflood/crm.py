@@ -204,6 +204,9 @@ class CRM:
     constraint_axis : {"producer", "injector"}, default "producer"
         Sum each producer row or each injector column. Injector sums require
         fitting producers jointly. Individual bounds ignore this setting.
+    producer_shutins : bool, default False
+        Ignore zero production rates for each producer during fitting only.
+        Predictions and reported residuals still include these timesteps.
 
     Examples
     ----------
@@ -221,6 +224,7 @@ class CRM:
         primary: bool = True,
         tau_selection: str = "per-pair",
         constraints: str = "positive",
+        producer_shutins: bool = False,
         *,
         constraint_axis: str = "producer",
     ):
@@ -229,6 +233,10 @@ class CRM:
             msg = "primary must be a boolean"
             raise TypeError(msg)
         self.primary = primary
+        if not isinstance(producer_shutins, bool):
+            msg = "producer_shutins must be a boolean"
+            raise TypeError(msg)
+        self.producer_shutins = producer_shutins
         valid_constraints = (
             "positive",
             "up-to one",
@@ -329,16 +337,20 @@ class CRM:
             "sum-to-one",
         )
 
+    def _squared_error(self, production, predicted):
+        error = production - predicted
+        if self.producer_shutins:
+            error[production == 0] = 0
+        return np.sum(error**2)
+
     def _fit_producers(self, initial_guess, num_cores, kwargs):
         injection, time = self.injection, self.time
         bounds, constraints = self._get_bounds()
 
         def fit_well(production, x0):
-            # residual is an L2 norm
             def residual(x, production):
-                return sum(
-                    (production - self._calculate_qhat(x, production, injection, time)) ** 2
-                )
+                predicted = self._calculate_qhat(x, production, injection, time)
+                return self._squared_error(production, predicted)
 
             return optimize.minimize(
                 residual,
@@ -667,10 +679,17 @@ class CRM:
             extra = () if pressure is None else (pressure[:, index], pressure)
             if analytic:
                 return _core.crm_loss_gradient(
-                    params, rates, injection, time, per_pair, self.primary, extra or None
+                    params,
+                    rates,
+                    injection,
+                    time,
+                    per_pair,
+                    self.primary,
+                    extra or None,
+                    self.producer_shutins,
                 )
             predicted = self._calculate_qhat(params, rates, injection, time, *extra)
-            return np.sum((rates - predicted) ** 2)
+            return self._squared_error(rates, predicted)
 
         def residual(x):
             wells = zip(x.reshape(n_prod, width), range(n_prod))
@@ -790,6 +809,9 @@ class CrmCompensated(CRM):
     constraint_axis : {"producer", "injector"}, default "producer"
         Sum each producer row or each injector column. Injector sums require
         fitting producers jointly. Individual bounds ignore this setting.
+    producer_shutins : bool, default False
+        Ignore zero production rates for each producer during fitting only.
+        Predictions and reported residuals still include these timesteps.
 
     Examples
     --------
@@ -871,11 +893,12 @@ class CrmCompensated(CRM):
                             per_pair,
                             self.primary,
                             (pressure_local, pressure),
+                            self.producer_shutins,
                         )
                     predicted = self._calculate_qhat(
                         x, production, injection, time, pressure_local, pressure
                     )
-                    return np.sum((production - predicted) ** 2)
+                    return self._squared_error(production, predicted)
 
                 return optimize.minimize(
                     residual,
@@ -1076,8 +1099,11 @@ class CrmInjector(CRM):
         primary: bool = True,
         tau_selection: str = "per-pair",
         constraints: str = "positive",
+        producer_shutins: bool = False,
     ):
-        super().__init__(primary, tau_selection, constraints, constraint_axis="injector")
+        super().__init__(
+            primary, tau_selection, constraints, producer_shutins, constraint_axis="injector"
+        )
 
 
 def _validate_inputs(
