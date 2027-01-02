@@ -2,6 +2,45 @@
 
 <!--next-version-placeholder-->
 
+## Unreleased
+
+### Changed
+
+- **Breaking change for `CrmInjector`**. In v0.4.0, `constraints="up-to one"` capped
+  each injector's total allocation. It now caps each individual gain at one.
+  Use `constraints="sum up-to one"` to keep the previous behavior.
+- `CRM` and `CrmCompensated` now accept `constraint_axis="producer"` (the default)
+  or `"injector"`. The axis selects which gains to sum for `"sum up-to one"`
+  (at most one) and `"sum-to-one"` (exactly one). `CrmInjector` remains available
+  as a wrapper around `CRM` with `constraint_axis="injector"`.
+- Joint injector fits and pressure-compensated fits now use analytic gradients
+  computed in Rust for built-in responses. Pass `jac=None` to use finite differences
+  or supply a custom gradient. [#166](https://github.com/frank1010111/pywaterflood/pull/166)
+
+### Added
+
+- Added `koval_factor` and `fractional_flow` in `pywaterflood.koval` and a
+  [water cut tutorial](https://github.com/frank1010111/pywaterflood/blob/master/docs/user-guide/koval.ipynb).
+  [#164](https://github.com/frank1010111/pywaterflood/pull/164)
+- Updated the [quickstart](https://github.com/frank1010111/pywaterflood/blob/master/docs/user-guide/7-minutes-to-pywaterflood.ipynb)
+  with an example of injector constraints in `CrmCompensated`.
+
+### Maintenance
+
+- Updated Read the Docs builds to Python 3.14 and Rust 1.91. Pinned Rust to
+  1.100.1 in Windows CI to avoid a compiler crash.
+
+## v0.4.0 (12/19/2026)
+
+- Added `CrmInjector` to fit producers jointly. For each injector, `"sum-to-one"`
+  allocated all injection across producers and `"up-to one"` allowed some
+  injection to remain unallocated. [#163](https://github.com/frank1010111/pywaterflood/pull/163)
+- Improved invalid constraint errors in `CRM` to list the accepted values.
+- Added the [aquifer tutorial](https://github.com/frank1010111/pywaterflood/blob/master/docs/user-guide/aquifer.ipynb) to the user guide.
+  [#118](https://github.com/frank1010111/pywaterflood/pull/118)
+- Added Python 3.14 to CI, updated Rust dependencies and wheel builds, and
+  switched formatting from Black to Ruff.
+
 ## v0.3.2 (11/10/2023)
 
 **Critical fix:**

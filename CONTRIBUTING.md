@@ -89,6 +89,8 @@ Ready to contribute? Here's how to set up `pywaterflood` for local development.
 
 6. If you've updated the documentation, check that sphinx still builds.
 
+   Run `nox -s notebooks` to check that the tutorials run.
+
    You need to make sure you've installed [pandoc](https://pandoc.org/installing.html), then use nox to build and serve them.
 
    ```console
