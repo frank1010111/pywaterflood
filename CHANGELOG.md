@@ -2,7 +2,7 @@
 
 <!--next-version-placeholder-->
 
-## Unreleased
+## v0.5.0 (1/1/2027)
 
 ### Changed
 
