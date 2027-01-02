@@ -810,6 +810,13 @@ def test_gain_caps(model, axis, constraint):
 
 
 @pytest.mark.parametrize("model", [CRM, CrmCompensated, CrmInjector])
+def test_producer_shutins_requires_boolean(model):
+    assert model().producer_shutins is False
+    with pytest.raises(TypeError, match="producer_shutins must be a boolean"):
+        model(producer_shutins="False")
+
+
+@pytest.mark.parametrize("model", [CRM, CrmCompensated, CrmInjector])
 @pytest.mark.parametrize("finite_difference", [False, True])
 def test_producer_shutins(model, finite_difference):
     time = np.arange(16.0)
@@ -837,5 +844,6 @@ def test_producer_shutins(model, finite_difference):
         )
         if shutins:
             np.testing.assert_allclose(crm.predict(), expected, atol=1e-6)
+            np.testing.assert_allclose(crm.residual(), production - expected, atol=1e-6)
         else:
             assert not np.allclose(crm.predict(), expected)
