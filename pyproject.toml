@@ -1,6 +1,6 @@
 [project]
 name = "pywaterflood"
-version = "0.4.0"
+version = "0.5.0"
 description = "Physics-inspired waterflood performance modeling"
 authors = [{ name = "Frank Male", email = "frank.male@psu.edu" }]
 license = { file = "LICENSE" }
