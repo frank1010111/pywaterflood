@@ -110,6 +110,53 @@ Before you submit a pull request, check that it meets these guidelines:
 3. The pull request should work for all currently supported operating systems
    and versions of Python.
 
+## Releasing a new version
+
+### Prepare a release pull request
+
+1. Wait for the changes planned for the release to merge into `master`.
+   Create a release branch from the latest `origin/master`.
+2. Set `version` in `pyproject.toml` to the new version without the `v` prefix.
+   Run `uv lock` and review the changes to `uv.lock`. Python reads
+   `__version__` from the installed package metadata.
+3. In `CHANGELOG.md`, replace `## Unreleased` with `## vX.Y.Z (MM/DD/YYYY)`.
+   Check the entries against changes since the last tag. Include migration
+   instructions for breaking changes.
+4. Run `nox -s lint tests notebooks build` and check the documentation with
+   `nox -s docs -- --serve`. Commit the version, lockfile, and changelog together.
+5. Open a pull request against `master`. Check CI and the Linux, macOS, Windows,
+   and source builds before merging. The [publishing workflow](.github/workflows/publish-to-pypi.yml)
+   also uploads to TestPyPI and skips files that already exist.
+
+### Tag and publish
+
+After the release pull request merges, verify that the release commit passed CI
+and is still the tip of `origin/master`. Substitute the release version below.
+If other commits have landed, use the release merge commit SHA in place of
+`origin/master`.
+
+```bash
+git fetch origin master --tags
+version=X.Y.Z
+git tag -a "v$version" origin/master -m "Release v$version"
+git push origin "v$version"
+gh release create "v$version" --verify-tag --draft --title "v$version" --generate-notes
+```
+
+Review the draft on GitHub and add the highlights and migration instructions
+from the changelog. **Publishing the GitHub release triggers the PyPI upload.**
+Pushing the tag alone does not publish the package.
+
+### Verify the release
+
+1. Follow the publishing workflow in GitHub Actions. Check that the source
+   archive and wheels for all three platforms appear on PyPI and on the GitHub release.
+2. In a fresh virtual environment on a supported platform, run
+   `python -m pip install --only-binary=pywaterflood "pywaterflood==$version"`
+   and confirm that `python -c "import pywaterflood; print(pywaterflood.__version__)"`
+   reports the released version.
+3. Check that Read the Docs built the release and the tutorials render correctly.
+
 ## Code of Conduct
 
 Please note that the `pywaterflood` project is released with a
