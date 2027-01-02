@@ -25,6 +25,20 @@ jobs:
         with:
           extra_args: --hook-stage manual --all-files
 
+  notebooks:
+    name: Run documentation notebooks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: astral-sh/setup-uv@v7
+      - name: Execute user guide
+        run: uv tool run nox -s notebooks
+
   tests:
     name: ${{ matrix.os }} / ${{ matrix.python-version }}
     runs-on: ${{ matrix.os }}-latest
